@@ -63,6 +63,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Stop recompiling the Arduino framework on every PlatformIO build:
+  `generate_version.py` also runs as a `post:` script and adds the build time
+  and commit to project sources only. Without the `post:` entry it warns and
+  keeps the old global defines.
 - HIL persistent admission now requires a complete successful current target
   baseline and fresh clean diagnostics for interval/offset/gain writes,
   including explicit values. Failed or incomplete maintenance responses latch
