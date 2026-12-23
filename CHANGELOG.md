@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Migration from 1.1.0
+**Migration from 1.1.0**
 
 - Pin an exact source commit for the new APIs below. Package/version metadata
   remains `1.1.0` until a release; the version string does not identify these
@@ -92,7 +92,7 @@ no physical timing, persistent-write or calibration qualification.
 
 ## [1.1.0] - 2026-09-11
 
-### Migration from 1.0.1
+**Migration from 1.0.1**
 
 - Rebuild consumers: `Config` and `SettingsSnapshot` have appended fields.
   Driver storage also includes fixed pending-write state. Existing positional
@@ -278,7 +278,7 @@ and unrun scenarios are maintained in the
   legacy PlatformIO aliases, duplicate diagnostic transaction code, and
   superseded generated HIL transcripts.
 
-### Validation
+**Validation**
 
 - GitHub Actions passes Arduino ESP32-S3/S2 builds, native tests, library
   validation, and native ESP-IDF v6.0.1 ESP32-S3/S2 example builds.
@@ -296,7 +296,17 @@ and unrun scenarios are maintained in the
 
 ## [1.0.0] - 2026-06-02
 
+**Compatibility**
+
+- Source compatibility break: code that copies or moves `EE871::EE871`
+  instances by value must keep drivers in stable storage and pass references or
+  pointers instead.
+- `SettingsSnapshot` layout changed. ABI/layout-sensitive users must rebuild
+  and should not persist or externally share raw snapshot layouts.
+- Normal one-instance users should only need to rebuild.
+
 ### Added
+
 - Framework-neutral EE871-E2 core with injected GPIO-style E2 callbacks.
 - Arduino and native ESP-IDF diagnostic/basic bring-up examples.
 - Deterministic native fake E2 transport for host-side runtime fault injection.
@@ -319,6 +329,7 @@ and unrun scenarios are maintained in the
   error-code names.
 
 ### Changed
+
 - Public docs clarify that EE871-E2 uses GPIO-style E2 signaling, not Arduino
   `Wire`, ESP-IDF `driver/i2c_master`, or a hardware I2C peripheral.
 - Public API contracts document blocking behavior, timing bounds,
@@ -340,6 +351,7 @@ and unrun scenarios are maintained in the
   checks.
 
 ### Fixed
+
 - Byte-timeout accounting in E2 bit helpers uses saturating arithmetic and avoids
   overflow in the elapsed-time accumulator.
 - Unsupported EE871 main-command reads return `NOT_SUPPORTED` before E2 traffic,
@@ -349,7 +361,8 @@ and unrun scenarios are maintained in the
 - Dirty-state tracking covers first-byte accepted/readback-failed cases for
   multi-byte persistent writes.
 
-### Validation
+**Validation**
+
 - Native tests: 31 passing.
 - Arduino ESP32-S3/S2 PlatformIO builds: passing in local readiness runs.
 - ESP32-S3 safe HIL: PASS.
@@ -363,15 +376,8 @@ and unrun scenarios are maintained in the
   stuck-line fault-jig tests, power-cycle persistence, CO2 calibration writes,
   and bus-address write/recovery.
 
-### Compatibility
-- Source compatibility break: code that copies or moves `EE871::EE871`
-  instances by value must keep drivers in stable storage and pass references or
-  pointers instead.
-- `SettingsSnapshot` layout changed. ABI/layout-sensitive users must rebuild
-  and should not persist or externally share raw snapshot layouts.
-- Normal one-instance users should only need to rebuild.
+**Known Limitations**
 
-### Known Limitations
 - Physical fault-jig validation is incomplete.
 - Pure ESP-IDF build proof depends on a passing GitHub Actions matrix or local
   ESP-IDF environment.
@@ -415,20 +421,21 @@ and unrun scenarios are maintained in the
 
 ## [0.1.1] - 2026-02-03
 
+Includes earlier development work that had no separate published release.
+
+### Added
+
+- Initial release with template structure
+- ESP32-S2 and ESP32-S3 support
+
 ### Changed
+
 - Rename PlatformIO CLI example environments to `ex_cli_s2` and `ex_cli_s3`
 - Set default PlatformIO environment to `ex_cli_s3`
 
 ### Removed
+
 - Compile-only CI environments
-
-### Earlier development work
-
-Includes earlier development work that had no separate published release.
-
-#### Added
-- Initial release with template structure
-- ESP32-S2 and ESP32-S3 support
 
 [Unreleased]: https://github.com/janhavelka/EE871-E2/compare/v1.1.0...HEAD
 [1.1.0]: https://github.com/janhavelka/EE871-E2/compare/v1.0.1...v1.1.0
