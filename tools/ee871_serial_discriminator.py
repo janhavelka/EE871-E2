@@ -116,11 +116,7 @@ def main(argv: list[str] | None = None) -> int:
     serial_args = SimpleNamespace(port=args.port, baud=args.baud)
     try:
         ser = hil.open_serial(serial_args)
-        _, _, handshake_timeout = hil.synchronize_cli(
-            ser,
-            args.timeout,
-            0.0,
-        )
+        _, _, handshake_timeout = hil.synchronize_cli(ser, args.timeout)
         if handshake_timeout:
             raise RuntimeError("serial CLI synchronization timed out")
 

@@ -2,7 +2,6 @@
 /// @brief ESP-IDF bringup CLI for EE871 (E2 bus)
 /// @note This is an EXAMPLE, not part of the library.
 
-#include <cerrno>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -31,11 +30,9 @@ static constexpr const char* LOG_COLOR_YELLOW = "\033[33m";
 static constexpr const char* LOG_COLOR_CYAN = "\033[36m";
 static constexpr const char* LOG_COLOR_GRAY = "\033[90m";
 
-static constexpr int LOG_LEVEL = 2;
 static constexpr size_t HELP_COMMAND_WIDTH = 32U;
 static constexpr size_t MAX_LINE_LENGTH = 127U;
 static constexpr const char* LINE_TOO_LONG_MARKER = "__input_line_too_long__";
-static constexpr uint16_t CUSTOM_MEM_SIZE = 0x100;
 static constexpr size_t REG_DUMP_CHUNK_LEN = 16;
 static constexpr uint32_t STRESS_PROGRESS_UPDATES = 10U;
 
@@ -81,9 +78,6 @@ const char* boolStr(bool value) {
 }
 
 void logInfo(const char* fmt, ...) {
-  if (LOG_LEVEL < 2) {
-    return;
-  }
   std::printf("%s[I]%s ", LOG_COLOR_CYAN, LOG_COLOR_RESET);
   va_list ap;
   va_start(ap, fmt);
@@ -93,9 +87,6 @@ void logInfo(const char* fmt, ...) {
 }
 
 void logWarn(const char* fmt, ...) {
-  if (LOG_LEVEL < 2) {
-    return;
-  }
   std::printf("%s[W]%s ", LOG_COLOR_YELLOW, LOG_COLOR_RESET);
   va_list ap;
   va_start(ap, fmt);
@@ -142,7 +133,6 @@ size_t traceHead = 0;
 size_t traceTail = 0;
 size_t traceCount = 0;
 uint32_t traceDropped = 0;
-bool traceEnabled = false;
 
 void clear() {
   traceHead = 0;
@@ -151,16 +141,12 @@ void clear() {
   traceDropped = 0;
 }
 
-void setEnabled(bool enabled) {
-  traceEnabled = enabled;
-}
-
 bool empty() {
-  return !traceEnabled || traceCount == 0U;
+  return !verboseMode || traceCount == 0U;
 }
 
 void push(EventType type, uint8_t value, uint16_t data) {
-  if (!traceEnabled) {
+  if (!verboseMode) {
     return;
   }
   if (traceCount >= TRACE_CAPACITY) {
@@ -173,7 +159,7 @@ void push(EventType type, uint8_t value, uint16_t data) {
 }
 
 void flush() {
-  if (!traceEnabled) {
+  if (!verboseMode) {
     return;
   }
   size_t emitted = 0;
@@ -208,7 +194,7 @@ void flush() {
 
 void printStats() {
   std::printf("=== Bus Trace ===\n");
-  std::printf("  Enabled: %s\n", traceEnabled ? "yes" : "no");
+  std::printf("  Enabled: %s\n", verboseMode ? "yes" : "no");
   std::printf("  Pending: %u\n", static_cast<unsigned>(traceCount));
   std::printf("  Dropped: %lu\n", static_cast<unsigned long>(traceDropped));
   std::printf("  Capacity: %u\n", static_cast<unsigned>(TRACE_CAPACITY));
@@ -1031,7 +1017,7 @@ SniffResult sniffBus(const EE871::Config& cfg, uint32_t durationMs) {
   return result;
 }
 
-void sniffAndPrint(const EE871::Config& cfg, uint32_t durationMs = 2000) {
+void sniffAndPrint(const EE871::Config& cfg, uint32_t durationMs) {
   std::printf("%s=== Bus Sniffer (%lu ms) ===%s\n",
               LOG_COLOR_CYAN,
               static_cast<unsigned long>(durationMs),
@@ -1058,7 +1044,7 @@ void sniffAndPrint(const EE871::Config& cfg, uint32_t durationMs = 2000) {
   }
 }
 
-void testClockPulses(const EE871::Config& cfg, int numPulses = 10) {
+void testClockPulses(const EE871::Config& cfg, int numPulses) {
   std::printf("%s=== Clock Pulse Test (%d pulses) ===%s\n",
               LOG_COLOR_CYAN,
               numPulses,
@@ -1115,7 +1101,7 @@ void sendStop(const EE871::Config& cfg) {
   cfg.delayUs(cfg.clockHighUs, cfg.busUser);
 }
 
-bool sendByteRaw(const EE871::Config& cfg, uint8_t data, bool verbose = false) {
+bool sendByteRaw(const EE871::Config& cfg, uint8_t data) {
   for (int i = 7; i >= 0; --i) {
     const bool bit = ((data >> i) & 1U) != 0U;
     cfg.setSda(bit, cfg.busUser);
@@ -1135,17 +1121,15 @@ bool sendByteRaw(const EE871::Config& cfg, uint8_t data, bool verbose = false) {
   cfg.setScl(false, cfg.busUser);
   cfg.delayUs(cfg.clockLowUs, cfg.busUser);
 
-  if (verbose) {
-    std::printf("  Sent 0x%02X -> %s%s%s\n",
-                static_cast<unsigned>(data),
-                okColor(ack),
-                ack ? "ACK" : "NACK",
-                LOG_COLOR_RESET);
-  }
+  std::printf("  Sent 0x%02X -> %s%s%s\n",
+              static_cast<unsigned>(data),
+              okColor(ack),
+              ack ? "ACK" : "NACK",
+              LOG_COLOR_RESET);
   return ack;
 }
 
-uint8_t readByteRaw(const EE871::Config& cfg, bool sendAck, bool verbose = false) {
+uint8_t readByteRaw(const EE871::Config& cfg, bool sendAck) {
   uint8_t data = 0;
   cfg.setSda(true, cfg.busUser);
   for (int i = 7; i >= 0; --i) {
@@ -1166,13 +1150,11 @@ uint8_t readByteRaw(const EE871::Config& cfg, bool sendAck, bool verbose = false
   cfg.delayUs(cfg.clockLowUs, cfg.busUser);
   cfg.setSda(true, cfg.busUser);
 
-  if (verbose) {
-    std::printf("  Read 0x%02X, sent %s%s%s\n",
-                static_cast<unsigned>(data),
-                sendAck ? LOG_COLOR_GREEN : LOG_COLOR_YELLOW,
-                sendAck ? "ACK" : "NACK",
-                LOG_COLOR_RESET);
-  }
+  std::printf("  Read 0x%02X, sent %s%s%s\n",
+              static_cast<unsigned>(data),
+              sendAck ? LOG_COLOR_GREEN : LOG_COLOR_YELLOW,
+              sendAck ? "ACK" : "NACK",
+              LOG_COLOR_RESET);
   return data;
 }
 
@@ -1358,7 +1340,7 @@ void testTransaction(const EE871::Config& cfg, uint8_t ctrlByte) {
               lvlAfterStart.scl ? "H" : "L",
               lvlAfterStart.sda ? "H" : "L");
   std::printf("\n2. Sending control byte 0x%02X...\n", static_cast<unsigned>(ctrlByte));
-  const bool ack = sendByteRaw(cfg, ctrlByte, true);
+  const bool ack = sendByteRaw(cfg, ctrlByte);
   if (!ack) {
     std::printf("   %sNACK%s received - device not responding\n", LOG_COLOR_RED, LOG_COLOR_RESET);
     sendStop(cfg);
@@ -1367,9 +1349,9 @@ void testTransaction(const EE871::Config& cfg, uint8_t ctrlByte) {
   }
   if ((ctrlByte & 0x01U) != 0U) {
     std::printf("\n3. Reading data byte...\n");
-    const uint8_t data = readByteRaw(cfg, true, true);
+    const uint8_t data = readByteRaw(cfg, true);
     std::printf("\n4. Reading PEC...\n");
-    const uint8_t pec = readByteRaw(cfg, false, true);
+    const uint8_t pec = readByteRaw(cfg, false);
     const uint8_t expectedPec = static_cast<uint8_t>((ctrlByte + data) & 0xFFU);
     const bool pecOk = (pec == expectedPec);
     std::printf("\n5. PEC check: received=0x%02X, expected=0x%02X -> %s%s%s\n",
@@ -1600,43 +1582,31 @@ void onLineSample(bool scl, bool sda) {
   s.lastSda = sda;
 }
 
-class BusSniffer {
-public:
-  void start(const EE871::Config* cfg) {
-    auto& s = snifferState();
-    s.lastScl = cfg->readScl(cfg->busUser);
-    s.lastSda = cfg->readSda(cfg->busUser);
-    s.transitions = 0;
-    s.startMs = nowMs();
-    s.state = SnifferState::State::IDLE;
-    s.currentByte = 0;
-    s.bitCount = 0;
-    s.isFirstByte = true;
-    s.haveLowByte = false;
-    s.active = true;
-    std::printf("[SNIFF] ON - use 'sniff' to stop\n");
-    std::printf("[SNIFF] WARNING: synchronous decode output perturbs E2 timing\n");
-  }
+void startSniffer(const EE871::Config& cfg) {
+  auto& s = snifferState();
+  s.lastScl = cfg.readScl(cfg.busUser);
+  s.lastSda = cfg.readSda(cfg.busUser);
+  s.transitions = 0;
+  s.startMs = nowMs();
+  s.state = SnifferState::State::IDLE;
+  s.currentByte = 0;
+  s.bitCount = 0;
+  s.isFirstByte = true;
+  s.haveLowByte = false;
+  s.active = true;
+  std::printf("[SNIFF] ON - use 'sniff' to stop\n");
+  std::printf("[SNIFF] WARNING: synchronous decode output perturbs E2 timing\n");
+}
 
-  void stop() {
-    auto& s = snifferState();
-    if (s.active) {
-      s.active = false;
-      const uint32_t elapsed = nowMs() - s.startMs;
-      std::printf("\n[SNIFF] OFF (%lu ms, %lu edges)\n",
-                  static_cast<unsigned long>(elapsed),
-                  static_cast<unsigned long>(s.transitions));
-    }
+void stopSniffer() {
+  auto& s = snifferState();
+  if (s.active) {
+    s.active = false;
+    const uint32_t elapsed = nowMs() - s.startMs;
+    std::printf("\n[SNIFF] OFF (%lu ms, %lu edges)\n",
+                static_cast<unsigned long>(elapsed),
+                static_cast<unsigned long>(s.transitions));
   }
-
-  bool isActive() const {
-    return snifferState().active;
-  }
-};
-
-BusSniffer& sniffer() {
-  static BusSniffer instance;
-  return instance;
 }
 
 }  // namespace diag
@@ -2219,7 +2189,7 @@ void processCommand(const char* input) {
       }
     } else if (std::strcmp(tok.argv[1], "dump") == 0) {
       uint8_t start = 0;
-      uint16_t len = CUSTOM_MEM_SIZE;
+      uint16_t len = EE871::cmd::CUSTOM_MEMORY_SIZE;
       if (tok.argc > 4) {
         logWarn("Usage: reg dump [start] [len]");
         return;
@@ -2229,7 +2199,7 @@ void processCommand(const char* input) {
           logWarn("Invalid start");
           return;
         }
-        len = static_cast<uint16_t>(CUSTOM_MEM_SIZE - start);
+        len = static_cast<uint16_t>(EE871::cmd::CUSTOM_MEMORY_SIZE - start);
       }
       if (tok.argc == 4) {
         if (!parseU16Token(tok.argv[3], len)) {
@@ -2237,7 +2207,7 @@ void processCommand(const char* input) {
           return;
         }
       }
-      if (len == 0U || (static_cast<uint16_t>(start) + len) > CUSTOM_MEM_SIZE) {
+      if (len == 0U || (static_cast<uint16_t>(start) + len) > EE871::cmd::CUSTOM_MEMORY_SIZE) {
         logWarn("Range out of bounds");
         return;
       }
@@ -2623,7 +2593,6 @@ void processCommand(const char* input) {
     if (verboseMode) {
       buslog::clear();
     }
-    buslog::setEnabled(verboseMode);
     logInfo("Verbose mode: %s%s%s", onOffColor(verboseMode), verboseMode ? "ON" : "OFF", LOG_COLOR_RESET);
   } else if (std::strcmp(trimmed, "trace stats") == 0) {
     buslog::printStats();
@@ -2639,10 +2608,10 @@ void processCommand(const char* input) {
   } else if (std::strcmp(trimmed, "clocktest") == 0) {
     diag::testClockPulses(deviceCfg, 10);
   } else if (std::strcmp(trimmed, "sniff") == 0) {
-    if (diag::sniffer().isActive()) {
-      diag::sniffer().stop();
+    if (diag::snifferState().active) {
+      diag::stopSniffer();
     } else {
-      diag::sniffer().start(&deviceCfg);
+      diag::startSniffer(deviceCfg);
     }
   } else if (std::strcmp(trimmed, "scan") == 0) {
     diag::scanAddresses(deviceCfg);
@@ -2713,7 +2682,6 @@ bool pollLine(char* out, size_t outCap) {
   static bool overflowed = false;
 
   while (true) {
-    errno = 0;
     const int ch = getchar();
     if (ch == EOF) {
       break;

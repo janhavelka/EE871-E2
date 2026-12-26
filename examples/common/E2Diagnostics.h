@@ -207,7 +207,7 @@ inline SniffResult sniffBus(const EE871::Config& cfg, uint32_t durationMs) {
 }
 
 /// Sniff and print bus activity
-inline void sniffAndPrint(const EE871::Config& cfg, uint32_t durationMs = 2000) {
+inline void sniffAndPrint(const EE871::Config& cfg, uint32_t durationMs) {
   Serial.printf("%s=== Bus Sniffer (%lu ms) ===%s\n", LOG_COLOR_CYAN, static_cast<unsigned long>(durationMs), LOG_COLOR_RESET);
   Serial.println("Monitoring bus activity...");
   
@@ -239,7 +239,7 @@ inline void sniffAndPrint(const EE871::Config& cfg, uint32_t durationMs = 2000) 
 // ============================================================================
 
 /// Generate clock pulses and verify
-inline void testClockPulses(const EE871::Config& cfg, int numPulses = 10) {
+inline void testClockPulses(const EE871::Config& cfg, int numPulses) {
   Serial.printf("%s=== Clock Pulse Test (%d pulses) ===%s\n", LOG_COLOR_CYAN, numPulses, LOG_COLOR_RESET);
   
   int successHigh = 0, successLow = 0;
@@ -301,7 +301,7 @@ inline void sendStop(const EE871::Config& cfg) {
 }
 
 /// Send a byte, return true if ACK received
-inline bool sendByteRaw(const EE871::Config& cfg, uint8_t data, bool verbose = false) {
+inline bool sendByteRaw(const EE871::Config& cfg, uint8_t data) {
   // Send 8 bits MSB first
   for (int i = 7; i >= 0; i--) {
     bool bit = (data >> i) & 1;
@@ -325,19 +325,17 @@ inline bool sendByteRaw(const EE871::Config& cfg, uint8_t data, bool verbose = f
   cfg.setScl(false, cfg.busUser);
   cfg.delayUs(cfg.clockLowUs, cfg.busUser);
   
-  if (verbose) {
-    Serial.printf("  Sent 0x%02X -> %s%s%s\n",
-                  data,
-                  okColor(ack),
-                  ack ? "ACK" : "NACK",
-                  LOG_COLOR_RESET);
-  }
+  Serial.printf("  Sent 0x%02X -> %s%s%s\n",
+                data,
+                okColor(ack),
+                ack ? "ACK" : "NACK",
+                LOG_COLOR_RESET);
   
   return ack;
 }
 
 /// Read a byte, send ACK/NACK
-inline uint8_t readByteRaw(const EE871::Config& cfg, bool sendAck, bool verbose = false) {
+inline uint8_t readByteRaw(const EE871::Config& cfg, bool sendAck) {
   uint8_t data = 0;
   
   cfg.setSda(true, cfg.busUser);  // Release SDA
@@ -362,13 +360,11 @@ inline uint8_t readByteRaw(const EE871::Config& cfg, bool sendAck, bool verbose 
   cfg.delayUs(cfg.clockLowUs, cfg.busUser);
   cfg.setSda(true, cfg.busUser);  // Release
   
-  if (verbose) {
-    Serial.printf("  Read 0x%02X, sent %s%s%s\n",
-                  data,
-                  sendAck ? LOG_COLOR_GREEN : LOG_COLOR_YELLOW,
-                  sendAck ? "ACK" : "NACK",
-                  LOG_COLOR_RESET);
-  }
+  Serial.printf("  Read 0x%02X, sent %s%s%s\n",
+                data,
+                sendAck ? LOG_COLOR_GREEN : LOG_COLOR_YELLOW,
+                sendAck ? "ACK" : "NACK",
+                LOG_COLOR_RESET);
   
   return data;
 }
@@ -603,7 +599,7 @@ inline void testTransaction(const EE871::Config& cfg, uint8_t ctrlByte) {
   
   // Control byte
   Serial.printf("\n2. Sending control byte 0x%02X...\n", ctrlByte);
-  bool ack = sendByteRaw(cfg, ctrlByte, true);
+  bool ack = sendByteRaw(cfg, ctrlByte);
   
   if (!ack) {
     Serial.printf("   %sNACK%s received - device not responding\n", LOG_COLOR_RED, LOG_COLOR_RESET);
@@ -615,10 +611,10 @@ inline void testTransaction(const EE871::Config& cfg, uint8_t ctrlByte) {
   // For read commands, read data + PEC
   if (ctrlByte & 0x01) {
     Serial.println("\n3. Reading data byte...");
-    uint8_t data = readByteRaw(cfg, true, true);
+    uint8_t data = readByteRaw(cfg, true);
     
     Serial.println("\n4. Reading PEC...");
-    uint8_t pec = readByteRaw(cfg, false, true);
+    uint8_t pec = readByteRaw(cfg, false);
     
     uint8_t expectedPec = (ctrlByte + data) & 0xFF;
     const bool pecOk = (pec == expectedPec);

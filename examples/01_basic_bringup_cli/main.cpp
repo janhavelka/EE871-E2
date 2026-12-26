@@ -51,7 +51,6 @@ static size_t traceHead = 0;
 static size_t traceTail = 0;
 static size_t traceCount = 0;
 static uint32_t traceDropped = 0;
-static bool traceEnabled = false;
 
 inline void clear() {
   traceHead = 0;
@@ -60,16 +59,12 @@ inline void clear() {
   traceDropped = 0;
 }
 
-inline void setEnabled(bool enabled) {
-  traceEnabled = enabled;
-}
-
 inline bool empty() {
-  return !traceEnabled || traceCount == 0;
+  return !verboseMode || traceCount == 0;
 }
 
 inline void push(EventType type, uint8_t value, uint16_t data) {
-  if (!traceEnabled) {
+  if (!verboseMode) {
     return;
   }
   if (traceCount >= TRACE_CAPACITY) {
@@ -108,7 +103,7 @@ inline size_t formatEvent(const Event& ev, char* out, size_t cap) {
 }
 
 inline void flush() {
-  if (!traceEnabled) {
+  if (!verboseMode) {
     return;
   }
   size_t emitted = 0;
@@ -131,7 +126,7 @@ inline void flush() {
 
 inline void printStats() {
   Serial.println("=== Bus Trace ===");
-  Serial.printf("  Enabled: %s\n", traceEnabled ? "yes" : "no");
+  Serial.printf("  Enabled: %s\n", verboseMode ? "yes" : "no");
   Serial.printf("  Pending: %u\n", static_cast<unsigned>(traceCount));
   Serial.printf("  Dropped: %lu\n", static_cast<unsigned long>(traceDropped));
   Serial.printf("  Capacity: %u\n", static_cast<unsigned>(TRACE_CAPACITY));
@@ -175,7 +170,6 @@ inline void delayUs(uint32_t us, void* user) {
 // Helper Functions
 // ============================================================================
 
-static constexpr uint16_t CUSTOM_MEM_SIZE = 0x100;
 static constexpr size_t REG_DUMP_CHUNK_LEN = 16;
 
 bool splitToken(const String& in, String& head, String& tail) {
@@ -1326,7 +1320,7 @@ void processCommand(const String& cmd) {
       }
     } else if (subcmd == "dump") {
       uint8_t start = 0;
-      uint16_t len = CUSTOM_MEM_SIZE;
+      uint16_t len = EE871::cmd::CUSTOM_MEMORY_SIZE;
       if (rest.length() > 0) {
         String startToken;
         String restAfterStart;
@@ -1350,10 +1344,10 @@ void processCommand(const String& cmd) {
             return;
           }
         } else {
-          len = static_cast<uint16_t>(CUSTOM_MEM_SIZE - start);
+          len = static_cast<uint16_t>(EE871::cmd::CUSTOM_MEMORY_SIZE - start);
         }
       }
-      if (len == 0 || (static_cast<uint16_t>(start) + len) > CUSTOM_MEM_SIZE) {
+      if (len == 0 || (static_cast<uint16_t>(start) + len) > EE871::cmd::CUSTOM_MEMORY_SIZE) {
         LOGW("Range out of bounds");
         return;
       }
@@ -1729,7 +1723,6 @@ void processCommand(const String& cmd) {
     if (verboseMode) {
       buslog::clear();
     }
-    buslog::setEnabled(verboseMode);
     LOGI("Verbose mode: %s%s%s", onOffColor(verboseMode), verboseMode ? "ON" : "OFF", LOG_COLOR_RESET);
   } else if (trimmed == "trace stats") {
     buslog::printStats();

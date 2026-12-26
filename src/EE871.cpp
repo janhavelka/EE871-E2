@@ -1848,16 +1848,12 @@ Status EE871::_updateHealth(const Status& st) {
   if (st.ok()) {
     _lastOkMs = _nowMs;
     _consecutiveFailures = 0;
-    if (_totalSuccess != std::numeric_limits<uint32_t>::max()) {
-      _totalSuccess++;
-    }
+    incrementSaturated(_totalSuccess);
     _driverState = DriverState::READY;
   } else {
     _lastErrorMs = _nowMs;
     _lastError = st;
-    if (_totalFailures != std::numeric_limits<uint32_t>::max()) {
-      _totalFailures++;
-    }
+    incrementSaturated(_totalFailures);
     if (_consecutiveFailures != std::numeric_limits<uint8_t>::max()) {
       _consecutiveFailures++;
     }

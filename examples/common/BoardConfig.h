@@ -5,8 +5,8 @@
  * These are convenience defaults for reference designs only.
  * NOT part of the library API. Override for your hardware.
  *
- * @warning The library itself is board-agnostic. All pins are passed via Config.
- *          These defaults are provided for examples only.
+ * @note The transport owns the pins. Config::busUser points to that transport's
+ *       pin storage in the example.
  */
 
 #pragma once
@@ -20,9 +20,7 @@ namespace board {
 // ====================================================================
 // EXAMPLE DEFAULTS - ESP32-S2 / ESP32-S3 REFERENCE HARDWARE
 // ====================================================================
-// These values are NOT library defaults. They are example-only values.
-// Override them for your board by creating your own BoardConfig.h or
-// passing explicit values to Config structs in your application.
+// Set the pins here or supply your own transport and pin storage.
 // ====================================================================
 
 /// @brief E2 DATA pin. Example default for ESP32-S2/S3.

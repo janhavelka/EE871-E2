@@ -14,7 +14,7 @@
 
 // Compile-time validation
 #if LOG_LEVEL < 0 || LOG_LEVEL > 4
-#error "LOG_LEVEL must be 0-4 (0=off, 1=error, 2=info, 3=debug, 4=trace)"
+#error "LOG_LEVEL must be 0-4"
 #endif
 
 #ifndef LOG_SERIAL
@@ -25,7 +25,6 @@
 #define LOG_COLOR_RED    "\033[31m"
 #define LOG_COLOR_GREEN  "\033[32m"
 #define LOG_COLOR_YELLOW "\033[33m"
-#define LOG_COLOR_BLUE   "\033[34m"
 #define LOG_COLOR_CYAN   "\033[36m"
 #define LOG_COLOR_GRAY   "\033[90m"
 #define LOG_COLOR_RESULT(ok) ((ok) ? LOG_COLOR_GREEN : LOG_COLOR_RED)
@@ -51,12 +50,6 @@ inline void log_begin(unsigned long baud = 115200) {
 #define LOG_PRINT_WITH_TAG(tagColor, tag, fmt, ...) \
   LOG_SERIAL.printf(tagColor "[" tag "]" LOG_COLOR_RESET " " fmt "\n", ##__VA_ARGS__)
 
-/// @brief Log error message (level >= 1)
-#define LOGE(fmt, ...) \
-  do { \
-    if (LOG_LEVEL >= 1) LOG_PRINT_WITH_TAG(LOG_COLOR_RED, "E", fmt, ##__VA_ARGS__); \
-  } while (0)
-
 /// @brief Log warning message (level >= 2)
 #define LOGW(fmt, ...) \
   do { \
@@ -67,16 +60,4 @@ inline void log_begin(unsigned long baud = 115200) {
 #define LOGI(fmt, ...) \
   do { \
     if (LOG_LEVEL >= 2) LOG_PRINT_WITH_TAG(LOG_COLOR_CYAN, "I", fmt, ##__VA_ARGS__); \
-  } while (0)
-
-/// @brief Log debug message (level >= 3)
-#define LOGD(fmt, ...) \
-  do { \
-    if (LOG_LEVEL >= 3) LOG_PRINT_WITH_TAG(LOG_COLOR_BLUE, "D", fmt, ##__VA_ARGS__); \
-  } while (0)
-
-/// @brief Log trace message (level >= 4)
-#define LOGT(fmt, ...) \
-  do { \
-    if (LOG_LEVEL >= 4) LOG_PRINT_WITH_TAG(LOG_COLOR_GRAY, "T", fmt, ##__VA_ARGS__); \
   } while (0)

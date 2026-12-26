@@ -366,7 +366,7 @@ public:
   }
 
   /// Active normalized configuration.
-  /// @return Current configuration copy stored by begin(), or defaults before begin().
+  /// @return Const reference to the stored configuration. end() restores defaults.
   const Config& getConfig() const { return _config; }
 
   /// Copy current configuration, feature-cache, and health state.
@@ -939,7 +939,7 @@ private:
   Status _updateHealth(const Status& st);
 
   void _resetStoppedState();
-  void _markPersistentConfigDirty(const Status& st, uint8_t address, uint8_t length = 1);
+  void _markPersistentConfigDirty(const Status& st, uint8_t address, uint8_t length);
   void _clearPersistentConfigDirty();
 
   // =========================================================================

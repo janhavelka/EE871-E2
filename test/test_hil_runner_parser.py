@@ -505,12 +505,12 @@ class HilRunnerParserTest(unittest.TestCase):
         )
         for target, flag, value, payload in cases:
             with self.subTest(target=target, payload=payload):
-                ser, summary, code = self.run_maintenance(
+                ser, _, code = self.run_maintenance(
                     [flag, value], {target: [MaintenanceSerial.OK + payload + "\n> \n"]},
                 )
                 self.assertNotEqual(0, code)
                 self.assertNotIn(f"{target} {value}", ser.sent)
-        ser, summary, code = self.run_maintenance(
+        ser, _, code = self.run_maintenance(
             responses={"interval": [MaintenanceSerial.OK + "Interval: 149 deciseconds (14.9 s)\n> \n"]},
         )
         self.assertNotEqual(0, code)
@@ -519,7 +519,7 @@ class HilRunnerParserTest(unittest.TestCase):
     def test_main_stale_clean_diagnostics_do_not_admit_maintenance(self):
         clean = "=== Persistent Config Dirty State ===\n" + MaintenanceSerial.CLEAN + "> \n"
         incomplete = "=== Persistent Config Dirty State ===\npersistentConfigDirty: no\nresyncNeeded: no\n> \n"
-        ser, summary, code = self.run_maintenance(
+        ser, _, code = self.run_maintenance(
             ["--maintenance-interval", "160"], {"dirty": [clean] * 3 + [incomplete]},
         )
         self.assertNotEqual(0, code)
@@ -629,7 +629,7 @@ class HilRunnerParserTest(unittest.TestCase):
         )
         for responses in cases:
             with self.subTest(responses=responses):
-                ser, summary, code = self.run_maintenance(["--maintenance-interval", "160"], responses)
+                ser, _, code = self.run_maintenance(["--maintenance-interval", "160"], responses)
                 self.assertNotEqual(0, code)
                 self.assertNotIn("interval 160", ser.sent)
 
@@ -1458,9 +1458,7 @@ After:
         text, reason, timed_out = runner.read_until_ready(
             FakeSerial(),
             timeout_s=0.2,
-            idle_s=0.001,
             command=None,
-            require_prompt=True,
         )
 
         self.assertFalse(timed_out)
@@ -1575,9 +1573,6 @@ After:
             def write(self, data: bytes) -> int:
                 return len(data)
 
-            def flush(self) -> None:
-                pass
-
             def read(self, _size: int) -> bytes:
                 if not hasattr(self, "sent_prompt"):
                     self.sent_prompt = True
@@ -1630,9 +1625,7 @@ After:
         text, reason, timed_out = runner.read_until_ready(
             FakeSerial(),
             timeout_s=0.2,
-            idle_s=0.001,
             command="offset",
-            require_prompt=True,
         )
 
         self.assertFalse(timed_out)
@@ -1658,9 +1651,7 @@ After:
         text, reason, timed_out = runner.read_until_ready(
             FakeSerial(),
             timeout_s=0.02,
-            idle_s=0.001,
             command="offset",
-            require_prompt=True,
         )
 
         self.assertTrue(timed_out)
@@ -1688,9 +1679,7 @@ After:
         text, reason, timed_out = runner.read_until_ready(
             FakeSerial(),
             timeout_s=0.1,
-            idle_s=0.001,
             command="interval",
-            require_prompt=True,
         )
 
         self.assertFalse(timed_out)
@@ -1721,9 +1710,7 @@ After:
         text, reason, timed_out = runner.read_until_ready(
             FakeSerial(),
             timeout_s=0.2,
-            idle_s=0.001,
             command="offset",
-            require_prompt=True,
         )
 
         self.assertFalse(timed_out)

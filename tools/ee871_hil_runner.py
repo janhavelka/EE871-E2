@@ -45,8 +45,8 @@ ANSI_RE = re.compile(r"\x1B\[[0-?]*[ -/]*[@-~]")
 PROMPT_LINE_RE = re.compile(r"(?m)^>[ \t]*\r?\n")
 PROMPT_RE = re.compile(PROMPT_LINE_RE.pattern + r"\Z")
 HEADER_RE = re.compile(r"^[ \t]*(=== [^\r\n]+ ===)[ \t]*\r?$", re.MULTILINE)
-BOOL_TRUE = {"yes", "true", "1", "on"}
-BOOL_FALSE = {"no", "false", "0", "off"}
+BOOL_TRUE = {"yes", "true", "1"}
+BOOL_FALSE = {"no", "false", "0"}
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -821,17 +821,13 @@ def sync_reply_complete(text: str) -> bool:
 def read_until_ready(
     ser: object,
     timeout_s: float,
-    idle_s: float,
     command: str | None = None,
-    require_prompt: bool = False,
     *,
     synchronizing: bool = False,
     capture: list[str] | None = None,
 ) -> tuple[str, str, bool]:
     deadline = time.monotonic() + timeout_s
-    last_data_at = time.monotonic()
-    data_seen = False
-    completion_seen = command is None and not require_prompt
+    completion_seen = command is None
     # A caller-owned buffer keeps the transcript available on disconnect or Ctrl+C.
     chunks = [] if capture is None else capture
     chunks.clear()  # A reused buffer must never contribute to the current reply.
@@ -839,33 +835,18 @@ def read_until_ready(
     while time.monotonic() < deadline:
         pending = int(getattr(ser, "in_waiting", 0) or 0)
         data = ser.read(pending or 1)
-        if data:
-            chunks.append(decode(data))
-            data_seen = True
-            last_data_at = time.monotonic()
-            joined = "".join(chunks)
-            if synchronizing:
-                if sync_reply_complete(joined):
-                    return joined, "prompt", False
-                continue
-            if command is not None and response_has_completion(command, joined):
-                completion_seen = True
-            if (
-                PROMPT_RE.search(strip_ansi(joined))
-                and (command is None or completion_seen)
-            ):
+        if not data:
+            continue
+        chunks.append(decode(data))
+        joined = "".join(chunks)
+        if synchronizing:
+            if sync_reply_complete(joined):
                 return joined, "prompt", False
             continue
-        now = time.monotonic()
-        if (
-            data_seen
-            and completion_seen
-            and not require_prompt
-            and (now - last_data_at) >= idle_s
-        ):
-            return "".join(chunks), "completion-idle" if command else "serial-idle", False
-        if data_seen and command is None and not require_prompt and (now - last_data_at) >= idle_s:
-            return "".join(chunks), "serial-idle", False
+        if command is not None and response_has_completion(command, joined):
+            completion_seen = True
+        if completion_seen and PROMPT_RE.search(strip_ansi(joined)):
+            return joined, "prompt", False
 
     return "".join(chunks), "timeout", True
 
@@ -873,24 +854,20 @@ def read_until_ready(
 def synchronize_cli(
     ser: object,
     timeout_s: float,
-    idle_s: float = 0.0,
     *,
     capture: list[str] | None = None,
 ) -> tuple[str, str, bool]:
-    """Establish command framing without touching the E2 transport.
+    """Require the complete cache-only dirty-state reply and its prompt.
 
-    The leading newline terminates any partial command left by a previous host
-    session. ``dirty`` is non-empty, so the CLI must answer even though it
-    intentionally ignores blank lines. Require the complete named dirty-state
-    response and its prompt. The caller decides whether dirty state is allowed.
+    Attach with an empty CLI input buffer. The leading newline submits any
+    pending command, including a write. The caller decides whether dirty
+    state is allowed.
     """
     if ser.write(CLI_SYNC_BYTES) != len(CLI_SYNC_BYTES):
         raise OSError("short serial write during CLI synchronization")
     return read_until_ready(
         ser,
         timeout_s,
-        idle_s,
-        require_prompt=True,
         synchronizing=True,
         capture=capture,
     )
@@ -1181,9 +1158,7 @@ def run_serial_command(
     response, wait_reason, timed_out = read_until_ready(
         ser,
         timeout_s,
-        args.idle,
         command,
-        require_prompt=True,
         capture=capture,
     )
     elapsed = time.monotonic() - start
@@ -1543,7 +1518,7 @@ def main(argv: list[str] | None = None) -> int:
             started = time.monotonic()
             capture: list[str] = []
             try:
-                initial_output, _, sync_timed_out = synchronize_cli(ser, args.timeout, args.idle, capture=capture)
+                initial_output, _, sync_timed_out = synchronize_cli(ser, args.timeout, capture=capture)
             except (OSError, KeyboardInterrupt) as exc:
                 initial_output = "".join(capture)
                 results.append(serial_interruption("sync", exc, started))
