@@ -1,18 +1,13 @@
 # EE871 E2 Protocol + Register Map (Implementation Reference)
 
-**Target device:** EE871 CO2 probe, E2 interface. The retained wired-product
-guide describes ranges up to **5% CO2 (50,000 ppm)**; confirm the ordered model.
-The driver represents all 16-bit values and leaves product/application range
-validation to the caller.
+This guide covers the wired EE871 CO2 probe with E2 interface. The EE871
+addendum lists models up to 10,000 ppm. The digital interface guide also
+lists a **5% CO2 (50,000 ppm)** variant. Check the ordered model. The driver
+returns the full unsigned 16-bit value and the application enforces its range.
 
-Last reviewed: 2026-10-30.
-
-This is the curated implementation reference. It condenses the vendor PDFs and
-the driver requirements into one working protocol document. For release or
-safety-critical decisions, verify any disputed value against the source PDFs
-listed in Section 14. Current validation status lives in
-[EE871_E2_HARDWARE_VALIDATION_MATRIX.md](EE871_E2_HARDWARE_VALIDATION_MATRIX.md),
-not in this protocol reference.
+Reviewed 2026-12-26 against the vendor documents in Section 14.
+See the [validation matrix](EE871_E2_HARDWARE_VALIDATION_MATRIX.md) for
+tested firmware, bench results and limitations.
 
 ---
 
@@ -55,32 +50,30 @@ the wired E2 driver's range or behavior.
 Let VDD be the E2 bus pull-up voltage.
 
 **Electrical levels (E2 Interface Specification v4.1):**
-- Input high threshold: **VIH >= 0.8*VDD** (max VIH = VDD + 0.3 V)
-- Input low threshold: **VIL <= 0.2*VDD** (or <=0.8 V, whichever is smaller)
+- Input high threshold: **VIH >= 0.8 × VDD** (max VIH = VDD + 0.3 V)
+- Input low threshold: **VIL <= 0.2 × VDD** (or <=0.8 V, whichever is smaller)
 - Output low level: **VOL <= 0.7 V @ IOL = 0.5 mA**
 - Line capacitance to ground: **Cline <= 1 nF** (example condition @ Rup = 22 kΩ)
 
-**Bus-high voltage (CO2 E2 addendum):**
-- VDD (bus-high voltage) **3.6...5.2 V**, recommended **4.5...5.0 V** for minimizing supply current.
-
-> Practical note: because the bus is open-drain, the **pull-up voltage defines the bus HIGH level**.
-> In many systems the pull-ups go to the same rail that powers the probe (within the allowed VDD range).
-> If your MCU is 3.3 V, use a **bidirectional open-drain level shifter** compatible with clock stretching.
+AN1611-1 Section 2 and the EE871 addendum (p. 1) specify **3.6–5.2 V**
+for bus high, with **4.5–5.0 V** recommended. The pull-up rail sets that
+level. Use a bidirectional open-drain level shifter that allows clock
+stretching between this bus and a 3.3 V MCU.
 
 ### 2.4 Pull-ups and bus constraints
-- Pull-up resistor range:
-  - E2 spec: **1 kΩ...100 kΩ**
-  - CO2 addendum: **4.7 kΩ...100 kΩ**
+- Use **4.7–100 kΩ** for the EE871. The generic E2 range starts at 1 kΩ.
+  Count parallel pull-ups on each line when determining the effective
+  resistance (E2 v4.1, p. 4).
 - Clock frequency depends on line capacitance + pull-ups.
 - EE871 E2 cable length guideline: **<= 10 m**.
 
 ### 2.5 Probe supply and communication load
 
-The wired EE871 user guide specifies **4.75...7.5 VDC** probe supply and
+The wired EE871 user guide (p. 2) specifies **4.75...7.5 VDC** probe supply and
 average current from **120 uA at a 1 h interval to 4.3 mA at 15 s**. The probe
-supply range is separate from the bus pull-up range above. Use the ordered
-probe's current-peak specification when sizing its supply; product and module
-current profiles in the retained sources are not interchangeable.
+supply (+UB) and E2 pull-ups have separate limits. A shared rail must
+satisfy both, so keep it within **4.75–5.2 V** including supply tolerance.
+Size the supply for the ordered probe's peak current.
 
 AN1611-1 describes communication as a separate power state. Unnecessary bus
 traffic can prevent return to sleep; applications own polling and power policy.
@@ -125,7 +118,7 @@ verification described in Section 10.
 
 ### 3.5 Requested-delay calculation
 
-`EE871::operationTimingBound()` is a pure calculation from explicit `Config`,
+`EE871::EE871::operationTimingBound()` is a pure calculation from explicit `Config`,
 available before initialization with no callbacks installed. It returns a
 checked `uint64_t` microsecond sum in `OperationTimingBound::requestedDelayUs`,
 without issuing protocol operations. The [README derivation](../README.md#programmatic-requested-delay-bounds)
@@ -169,11 +162,14 @@ ControlByte bits (b7..b0):
 - b3..b1: **DeviceAddress** (3 bits, 0...7)
 - b0: **R/W** (1 = Read, 0 = Write)
 
+All control-byte examples below use device address zero. For device address
+`n` in 0..7, use `base | (n << 1)` and include that encoded byte in the PEC.
+
 ### 4.3 PEC / checksum ("Packet Error Code")
 Checksum byte is always the **last byte** in every transmission.
 
 From spec:
-- Checksum is the **low byte of the sum** of all transmitted bytes.
+- Checksum is the **low byte of the sum** of the bytes preceding the PEC.
 
 Formulas:
 - **Read:** `PEC = (ControlByte + DataByte) & 0xFF`
@@ -208,20 +204,23 @@ If a main command is not implemented, slave may answer **0x55 or 0xFF**.
 
 ### 5.2 Write Byte to Slave
 **Structure:**
-`START -> ControlByte(write) -> AddressByte -> DataByte -> PEC -> STOP`
+`START -> ControlByte(write) -> ACK -> AddressByte -> ACK -> DataByte -> ACK -> PEC -> ACK -> STOP`
 
-Notes:
-- For WRITE commands, b0 (R/W) is always **0**.
+The slave acknowledges each byte, including the PEC. The master checks each
+ACK, attempts STOP on a NACK and reports the failure. Verify persistent
+storage separately by readback. For ACK and framing rules, see E2 v4.1
+Sections 2.2.2–2.2.4 and 2.3.2.
 
 Defined write main commands:
 - `0x10` Direct write to custom area (one byte at explicit custom address)
 - `0x50` Set internal custom pointer (sets pointer used by 0x51 reads)
 
 ### 5.3 Custom address pointer behavior
-- Internal custom pointer is:
-  - Set by **0x50** write: AddressByte = pointer high, DataByte = pointer low
-  - Defaults to **0x0000 after power-up**
-  - **Auto-increments after each read** via 0x51 (and after write commands per flowcharts)
+The pointer defaults to `0x0000` at power-up. A `0x50` command sets it to
+`(AddressByte << 8) | DataByte`. For EE871 use `0x00` for the high byte.
+A `0x51` read increments the pointer after each byte. The generic flowchart
+also shows an increment for a direct `0x10` write. Always set the pointer
+explicitly before a new read block (E2 v4.1 Section 2.3.2.5 and pp. 19–20).
 
 ---
 
@@ -239,11 +238,14 @@ From CO2 E2 addendum:
 - Subgroup = **0x09**
 - Available physical measurement bits byte = **0x08** (bit 3 set -> CO2 supported)
 
+The driver requires bit 3 and allows other availability bits. The niche
+HIL and soak plans expect the specific fixture value `0x08`.
+
 ### 6.3 Status byte (control byte 0x71)
 Status byte bit meanings match "Available physical measurements".
 - For EE871, only **bit 3 (CO2)** is relevant:
   - bit3 = 0 -> last CO2 measurement OK
-  - bit3 = 1 -> error during last measurement; read error code from custom memory (see Sec. 7.4.5)
+  - bit3 = 1 -> last measurement failed. Read error detail only if supported (Section 7.4.5).
 
 Reading status can start a new measurement and reset the interval counter
 only when the global interval is **>15 s** and the previous measurement is
@@ -253,7 +255,7 @@ second, so status evaluates the last measured value. Raw MV3/MV4 APIs do not
 read status or impose warm-up/freshness policy.
 
 ### 6.4 Measurement values for EE871 CO2
-From CO2 E2 addendum:
+From the EE871 addendum (p. 1) and AN1611-1 Section 8:
 - Measurement values 1 and 2: **not defined**
 - **Measurement value 3:** CO2 "fast response" (raw, no averaging), unsigned 16-bit, in ppm
 - **Measurement value 4:** CO2 averaged value (moving average of last 11 measurements), unsigned 16-bit, in ppm
@@ -270,14 +272,14 @@ This "captures" the paired bytes consistently in the slave.
 Custom memory is addressed by an **8-bit address 0x00...0xFF** (some are reserved).  
 To read:
 1) Set pointer with 0x50  
-2) Read bytes with repeated 0x51 (pointer auto-increments)
+2) Read each byte with a complete 0x51 frame and verify its PEC (Section 11.2).
 
 To write:
-- Use 0x10 to write (address, data) directly.
+- Use 0x10 for direct writes. Follow Section 11.3 for verification and paired interval writes.
 
 ### 7.1 Overview / capabilities discovery
-**0x03...0x3F** are "supported functions" bitfields (feature discovery).  
-If a bit is set, the feature is supported and the relevant registers exist.
+Feature bits occupy `0x03..0x09`. A set bit indicates support for that
+function. Addresses `0x0A..0x3F` are reserved (E2 v4.1 Section 2.4.1, p. 12).
 
 Key bytes:
 - **0x00** Firmware main version
@@ -285,6 +287,8 @@ Key bytes:
 - **0x02** E2 spec version used by device
 - **0x03** Offset/gain adjustment support by physical quantity; bit3 is CO2
 - **0x04** Adjustment-point support by physical quantity; bit3 is CO2
+- **0x05** General adjustment timestamp support in bit 0
+- **0x06** Adjustment timestamp support by physical quantity, CO2 in bit 3
 - **0x07** Operating functions supported bits (see Sec. 7.4.1)
 - **0x08** Operating mode supported bits (see Sec. 7.4.2)
 - **0x09** Special features supported bits (see Sec. 7.4.3)
@@ -354,6 +358,11 @@ Meaning (bit set = supported):
 - `0xC0` (R/W): **Bus-address** (0...7). Default 0.
 - `0xC1` (R/W): **Error code** (meaning depends on product addendum; for CO2 see Sec. 9)
 
+Bit 2 of `0x07` advertises address configuration and bit 7 advertises error
+detail (E2 v4.1, pp. 12 and 14). `writeBusAddress()` checks bit 2.
+`readBusAddress()` reads the stored byte even for fixed addresses and leaves
+range validation to the caller. `readErrorCode()` requires bit 7.
+
 `writeBusAddress()` verifies the stored value using the configured session
 address. It does not retarget the session, and the retained vendor sources do
 not establish when the new address becomes active. A lost response after the
@@ -412,28 +421,24 @@ may still have started adjustment; use the persistent diagnostics below
 instead of blindly repeating the command.
 
 #### 7.4.10 Address pointer visibility
-- `0xFE` Address pointer low byte
-- `0xFF` Address pointer high byte
+- `0xFE` (R) Address pointer low byte
+- `0xFF` (R) Address pointer high byte
 
 ---
 
 ## 8) Measurement timing (EE871 CO2 behavior)
 
-From CO2 E2 addendum:
+AN1611-1 Sections 4 and 6 give the following sequence.
 
-- Power-up warm-up:
-  - t_pwrup: **5...10 s**
-  - Warm-up stabilizes sensor; first measurement after ~4.3 s is mentioned in power-current section.
-
-- Measurement time:
-  - t_meas: **0.7 s**
-
-- Measurement interval (global):
-  - t_mti: **15...3600 s** (default factory often 15 s)
+- Stabilization takes **4.3–9.3 s**, followed by about **0.7 s** for measurement.
+- Allow **5–10 s** from power-up for the first reading. The 4.3 s figure
+  describes the earliest start of measurement.
+- The global interval is **15–3600 s**. The wired guide lists a 15 s factory setting.
 
 ### 8.1 Triggering a measurement via status byte
-If global measuring interval is **> 15 s**, a measurement can be triggered by reading **status byte (0x71)**,
-but only if the last measurement is older than **10 s**.
+Reading **status (0x71)** can trigger a measurement only when the global
+interval exceeds **15 s** and the previous measurement is older than **10 s**
+(AN1611-1 Sections 4 and 10).
 
 Triggered measurement behavior:
 - New measurement value available typically **5...10 s** after trigger.
@@ -446,7 +451,9 @@ Triggered measurement behavior:
 ---
 
 ## 9) Error codes (EE871 CO2 addendum)
-Error codes are read via custom memory error handling register (commonly 0xC1), and validity is indicated by status byte bit3.
+Interpret the supported `0xC1` custom register when status bit 3 reports
+an error. The `0xC1` read control byte for MV3 belongs to a different
+address space.
 
 CO2 error list (addendum):
 - 1: Supply Voltage Low detected
@@ -456,9 +463,9 @@ CO2 error list (addendum):
 
 ---
 
-## 10) Write timing and flash behavior (critical!)
+## 10) Write timing and flash behavior
 
-From CO2 E2 addendum (write timing):
+AN1611-1 Sections 5 and 7.3 describe the flash timing and interval exception.
 - Writing one byte with control byte **0x10** can take **<= 150 ms** (flash write).
 - During flash write, E2 communication interrupts are disabled.
 - If master tries to communicate during flash write, slave will **hold clock low** (clock stretching) until write finishes.
@@ -471,8 +478,8 @@ From CO2 E2 addendum (write timing):
 The `0x50` pointer update is volatile and does not use the flash delay or the
 flash STOP budget. Persistent maintenance APIs wait with bounded delays and
 verify the stored value by readback. A partial write or uncertain commit must
-remain visible through persistent dirty/resync diagnostics until a successful
-documented verification path clears it.
+remain visible through persistent dirty/resync diagnostics until
+`resyncPersistentConfig()` succeeds.
 
 Optional `Config::delayMs`/`yield` callbacks apply only to the post-write quiet
 wait before readback, in validated 1..50 ms slices (default 10 ms). Delay runs
@@ -483,11 +490,13 @@ STOP stretching or other protocol phases. See
 [timing and blocking](../README.md#timing-and-blocking) for ownership and void
 callback limitations.
 
-In this driver, uncertainty includes single-byte and raw custom writes when
+A single-byte or raw custom write becomes uncertain when
 PEC transmission, the final ACK, STOP, or readback fails after the write may
 have applied. A definitely sampled final PEC NACK does not newly dirty a
 previously clean single-byte write. The first error and all uncertain register
-targets survive later successful operations, `recover()`, and `end()`/`begin()`.
+targets survive later successful operations, `recover()`, and `end()`/`begin()`
+within the same driver instance. Save baselines and intent externally if
+they must survive a reboot.
 
 `resyncPersistentConfig()` reads and validates the global interval, reads
 advertised offset/gain and part-name fields, and reads every uncertain target.
@@ -505,60 +514,52 @@ accepting the result.
 
 ---
 
-## 11) Required transaction recipes (exact steps)
+## 11) Required transaction recipes
 
-### 11.1 Read a "normal" byte (control-byte addressed read)
-Use this for:
-- group low/high (0x11 / 0x41)
-- subgroup (0x21)
-- available measurements (0x31)
-- status (0x71)
-- measurement bytes
+Use the encoded control byte for the selected address (Section 4.2).
+Each read or write frame below has its own START and STOP.
 
-Steps:
-1) START
-2) Send ControlByte (read: b0=1) and expect ACK
-3) Read DataByte, then send master ACK
-4) Read PEC byte
-5) Send NACK
-6) STOP
-7) Verify `PEC == (ControlByte + DataByte) & 0xFF`
+### 11.1 Read a normal byte
 
-### 11.2 Read from custom memory at address A (0x00...0xFF)
-**Pointer + 0x51 reads**
-1) Write "set internal pointer":
-   - START
-   - ControlByte = 0x50 with bus address (write)
-   - AddressByte = 0x00 (pointer high for 8-bit addresses)
-   - DataByte = A (pointer low)
-   - PEC = (CB + Addr + Data) & 0xFF
-   - STOP
-2) Read with ControlByte 0x51:
-   - START
-   - ControlByte = 0x51 with bus address (read)
-   - Slave returns DataByte = mem[A]
-   - Master ACK
-   - Slave returns PEC
-   - Master NACK + STOP
-3) Verify PEC = (CB + Data) & 0xFF
+Use one frame per identity, availability, status or measurement byte.
 
-For reading multi-byte blocks (like 0xA0..0xAF), do step (1) once, then repeat (2) N times; pointer auto-increments.
+1. Issue START, send the read control byte and check the slave ACK.
+2. Read the data byte and send a master ACK.
+3. Read the PEC, send a master NACK and issue STOP.
+4. Accept the data only if `PEC == ((ControlByte + DataByte) & 0xFF)`.
 
-### 11.3 Write custom memory byte at address A
-1) START
-2) ControlByte = 0x10 with bus address (write)
-3) AddressByte = A
-4) DataByte = value
-5) PEC = (CB + Addr + Data) & 0xFF
-6) STOP
-7) **Wait** for flash write completion (up to 150 ms; up to 300 ms for the 0xC6/0xC7 pair)
-8) Read back to verify.
+### 11.2 Read custom memory
+
+1. Set the pointer once with a complete Section 5.2 write frame. Use control
+   base `0x50`, address byte `0x00` and data byte `A` for the starting register.
+   Check the slave ACK after every byte, including PEC. This update is volatile.
+2. For **each byte**, use the entire Section 11.1 sequence with control base
+   `0x51`, including the final NACK, STOP and PEC check. The pointer increments
+   automatically. Stop on the first failure and never read past `0xFF`.
+
+AN1611-1 Sections 7.1–7.2 show the pointer and read transactions.
+
+### 11.3 Write and verify custom memory
+
+For a supported writable register, send a Section 5.2 frame using control base
+`0x10`, address byte `A` and the requested data. Send
+`PEC = (ControlByte + A + DataByte) & 0xFF` and check all four slave ACKs.
+After STOP, allow for the flash write (default quiet wait 150 ms), then
+read the register using Section 11.2 and compare it with the requested byte.
+
+**Global interval exception.** Validate 150–36000 deciseconds, then write
+`0xC6` low and `0xC7` high in two complete frames. The device commits the
+pair after both bytes arrive. Wait once after the second STOP (default
+300 ms), read back both bytes and compare the pair. Even `customWrite()`
+on just one interval register first reads the other byte, validates the
+combined interval and uses this two-frame procedure (AN1611-1 Sections 5
+and 7.3).
 
 ---
 
 ## 12) Vendor implementation examples
 
-[AN0105](E2_interface_utilising_AN0105.pdf) includes the original 8051 master
+[AN0105](https://github.com/janhavelka/EE871-E2/blob/main/docs/E2_interface_utilising_AN0105.pdf) includes the original 8051 master
 examples for START/STOP, bytes, ACK/NACK, and checksum handling.
 
 Those examples demonstrate framing; their broad retry loop and
@@ -588,8 +589,8 @@ operations are synchronous, bounded, and task-context operations.
 
 ### 13.2 Current C++ API mapping
 
-The maintained implementation returns `EE871::Status`, preserving precise
-transport, validation, capability, and protocol failures:
+Driver reads and writes return `EE871::Status` with transport, validation, capability
+and protocol failures. The main entry points are listed below.
 
 - Protocol/custom memory: `readControlByte()`, `readU16()`,
   `setCustomPointer()`, `customRead()`, and `customWrite()`.
@@ -607,9 +608,6 @@ transport, validation, capability, and protocol failures:
   single-byte, multi-byte, and raw custom-memory writes. Cache-only
   `getLastPersistentOperation()` separately reports the latest operation's
   intent, phase evidence, readback and precise result.
-
-This section maps the protocol to the current library; it is not a generic C
-API compatibility requirement.
 
 ### 13.3 Mandatory robustness rules
 - Timeouts for clock stretching:
@@ -706,8 +704,10 @@ recovery, diagnostic or resync helper replays the request.
 
 ## 14) Source documents used
 
-- [E2 Interface Specification v4.1](E2_interface_specification_v4_1.pdf): physical layer, framing, commands, and generic custom memory.
-- [AN0105](E2_interface_utilising_AN0105.pdf): vendor master software examples.
-- [EE871 E2 addendum](EE871_E2_interface_addendum.pdf): device parameters and timing.
-- [AN1611-1](EE871_E2_CO2_interface_AN1611-1.pdf): CO2 timing, MV3/MV4 meaning, flash writes, and power modes. Sections 4 and 10 qualify status-trigger behavior; Section 5 specifies flash timing; Sections 7.1-7.2 describe the volatile pointer.
-- [EE871 digital interface guide](EE871_digital_interface_user_guide.pdf): wired device, 50,000 ppm range, pinout, and interval.
+| Local edition | Relevant material |
+| --- | --- |
+| [E2 Interface Specification v4.1](https://github.com/janhavelka/EE871-E2/blob/main/docs/E2_interface_specification_v4_1.pdf), approved 2011-05-20 | Physical layer, framing, control bytes and memory map in Sections 2.2–2.4, transaction diagrams on pp. 19–20. |
+| [AN0105 Rev. 1.2](https://github.com/janhavelka/EE871-E2/blob/main/docs/E2_interface_utilising_AN0105.pdf), April 2017 | Master implementation examples and measurement-time communication behavior. |
+| [EE871 E2 addendum v1.1](https://github.com/janhavelka/EE871-E2/blob/main/docs/EE871_E2_interface_addendum.pdf), released 2012-06-04 | EE871 identity, capabilities, electrical limits and error codes. |
+| [AN1611-1 Rev. 1.0](https://github.com/janhavelka/EE871-E2/blob/main/docs/EE871_E2_CO2_interface_AN1611-1.pdf), November 2016 | Electrical limits in Section 2, measurement and triggering in Sections 4 and 10, write timing in Section 5, power modes in Section 6, custom transactions in Section 7 and MV3/MV4 in Section 8. |
+| [EE871 digital interface user guide v1.2](https://github.com/janhavelka/EE871-E2/blob/main/docs/EE871_digital_interface_user_guide.pdf) | Wired connector on p. 1 and product ranges, supply and intervals on p. 2. |

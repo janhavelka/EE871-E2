@@ -10,6 +10,8 @@ ALLOW_UNICODE_NAMES    = NO
 OUTPUT_LANGUAGE        = English
 
 MARKDOWN_SUPPORT       = YES
+# Resolve links to section anchors in the maintained Markdown guides.
+MARKDOWN_ID_STYLE      = GITHUB
 TOC_INCLUDE_HEADINGS   = 3
 AUTOLINK_SUPPORT       = YES
 BUILTIN_STL_SUPPORT    = YES

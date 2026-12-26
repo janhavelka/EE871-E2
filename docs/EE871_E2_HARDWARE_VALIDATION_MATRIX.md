@@ -1,40 +1,34 @@
 # EE871-E2 Hardware Validation Matrix
 
-Last updated: 2026-10-30 (software evidence and documentation; hardware results unchanged).
+Updated 2026-12-26 with software evidence. The hardware results are unchanged.
 
 This is the maintained hardware evidence ledger and repeatable scenario plan.
 Results apply to the recorded firmware, fixture, configuration and exposure.
 A historical PASS does not qualify later code changes. Build and native-test
-results are separate from hardware results; see the [CI workflow](../.github/workflows/ci.yml)
+results are separate from hardware results; see the [CI workflow](https://github.com/janhavelka/EE871-E2/blob/main/.github/workflows/ci.yml)
 for software validation gates and the [HIL runner guide](EE871_E2_HIL_RUNNER.md)
 for capture commands.
 
 ## Software Validation
 
-The Unreleased implementation at
-[`5c920d00b7065a906b8fae7f4bf751a42796e955`](https://github.com/janhavelka/EE871-E2/commit/5c920d00b7065a906b8fae7f4bf751a42796e955)
-includes fail-closed HIL sender admission, checked CO2 samples, cooperative
-post-write waits, latest persistent-operation evidence and requested-delay
-bounds. Strict startup and atomic recovery are preserved. Local checks passed
-on 2026-10-29 and were repeated during the independent audit at
-`1b2582996d80717a2f60b5a18942f303a04031ca`, with unchanged executable source.
-The subsequent `795f970` revision corrects only documentation, including the
-`attemptedMask` header comment; it also has exact-commit CI evidence below.
+Each row identifies a tested revision. Build success and host simulations
+provide no physical timing, write, calibration or soak qualification.
 
-| Check | Result |
-| --- | --- |
-| `.\scripts\pio.cmd test -e native` | 134/134 native cases passed. |
-| `python -m unittest discover -s test -p "test_*.py"` | 100/100 Python cases passed. |
-| Timing, Arduino CLI, and native IDF example contract checkers | All passed. |
-| `python scripts/generate_version.py check` | Version.h, IDF manifest and Doxyfile match package version 1.1.0. |
-| `doxygen Doxyfile`, local Markdown/reference checks and `git diff --check` | Passed; documentation generated without warnings. |
-| `.\scripts\pio.cmd run -e ex_bringup_s3`, `ex_bringup_s2`, and `compat_tunnelmonitor_s3` (each with `-e`) | All three Arduino example builds passed; build-only evidence. |
-| [CI run 40915629506](https://github.com/janhavelka/EE871-E2/actions/runs/40915629506) at `5c920d00b7065a906b8fae7f4bf751a42796e955` | All six jobs passed: native tests, library validation, Arduino S2/S3, and native ESP-IDF 6.0.1 S2/S3. |
-| [CI run 40918686590](https://github.com/janhavelka/EE871-E2/actions/runs/40918686590) at `795f9708754300c6c3f0782998291cfa095e8e40` | All six jobs passed again for the later documentation revision. |
-| Local native-IDF 6.0.1 S2/S3 builds | NOT RUN: local SDK unavailable. The CI jobs above supply native-IDF build evidence. |
+| Revision | Local verification | CI |
+| --- | --- | --- |
+| [December `06cc0dd`](https://github.com/janhavelka/EE871-E2/commit/06cc0dd2adc64ffbe5cdf281ccaa0ed5a9d2c44b) | After cleanup, 134 native and 113 Python tests, three Arduino builds, timing and CLI contracts, IDF example checks, version checks and Git metadata tests passed. | [All six jobs passed](https://github.com/janhavelka/EE871-E2/actions/runs/51988673294). |
+| [December `613386c`](https://github.com/janhavelka/EE871-E2/commit/613386caa8e9535b66a249841d24aebaba7d8468) | 134 native and 113 Python tests passed, including the serial and CLI regressions below. All three Arduino builds, timing and CLI contracts, IDF example checks, version checks, Doxygen, local links and diff checks passed. | [All six jobs passed](https://github.com/janhavelka/EE871-E2/actions/runs/51986915540). |
+| October `5c920d0` | 134 native and 100 Python tests, three Arduino builds, contract, version and documentation checks passed. Repeated at `1b25829` with unchanged executable source. | [All six jobs passed](https://github.com/janhavelka/EE871-E2/actions/runs/40915629506), [also at `795f970`](https://github.com/janhavelka/EE871-E2/actions/runs/40918686590) after documentation corrections. |
+| September `3d32ac3` | 93 native and 58 Python tests and three Arduino builds passed. | [All six jobs passed](https://github.com/janhavelka/EE871-E2/actions/runs/34605633301). |
 
-Representative coverage in the [native suite](../test/test_basic.cpp) and
-[host runner suite](../test/test_hil_runner_parser.py):
+The December Arduino builds covered `ex_bringup_s2`, `ex_bringup_s3` and
+`compat_tunnelmonitor_s3`. Native ESP-IDF 6.0.1 builds for both targets
+ran in CI only. See [Contributing](../CONTRIBUTING.md#validation) for the
+commands. Check CI again on the exact release candidate.
+
+Representative coverage in the [native suite](https://github.com/janhavelka/EE871-E2/blob/main/test/test_basic.cpp),
+[host runner suite](https://github.com/janhavelka/EE871-E2/blob/main/test/test_hil_runner_parser.py) and
+[CLI tests](https://github.com/janhavelka/EE871-E2/blob/main/test/test_cli_contract.py) includes the following cases.
 
 | Contract | Regression evidence |
 | --- | --- |
@@ -44,18 +38,10 @@ Representative coverage in the [native suite](../test/test_basic.cpp) and
 | Resync proves coherence, not the requested write outcome | `test_interval_partial_write_resync_proves_coherence_not_requested_value` |
 | Timing bounds cover every pending target | `test_requested_delay_resync_bound_covers_no_targets_and_all_256_targets` |
 | Recovery is atomic and OFFLINE remains latched | `test_failed_recovery_is_atomic_and_keeps_offline_latched` |
-
-These software checks do not qualify physical writes, calibration, timing or
-new hardware behavior. Earlier September software verification at `3d32ac3`
-passed 93 native cases, 58 Python cases, three Arduino builds and
-[all six CI jobs](https://github.com/janhavelka/EE871-E2/actions/runs/34605633301).
-Those earlier counts belong to that revision, including the MCU-hosted fake
-suite described below.
-
-The final release revision must pass the CI workflow, including native
-ESP-IDF 6.0.1 builds for both ESP32-S3 and ESP32-S2. Each workflow run identifies
-the tested commit. Local `idf.py` builds were not run; an earlier green run
-does not establish success for a later candidate.
+| Synchronization consumes a complete dirty reply before the first command | `test_cli_sync_requires_a_complete_dirty_frame`, `test_main_keeps_sync_reply_out_of_version` |
+| Soak retries require an unambiguous, fully framed NACK | `test_soak_missing_prompt_never_retries`, `test_soak_framed_nack_retry_outcomes`, `test_soak_conflicting_diagnostics_never_pass` |
+| HIL preserves failure reports, partial output and the primary verdict | `test_main_reports_open_and_sync_failures`, `test_main_reports_command_and_close_failures`, `test_main_preserves_interrupted_dynamic_write`, `test_main_interrupted_close_keeps_primary_verdict` |
+| Numeric setters reject extra values before writing | `test_numeric_setters_require_exactly_one_value_in_both_clis` |
 
 ## September 11 Targeted HIL at 32dfb06
 
@@ -149,11 +135,10 @@ verified the retained bootloader, partition table and application against
 flash. Only the application at `0x10000` was replaced and restored; the test
 did not deploy the new library to production.
 
-Local captures and temporary harness sources are retained under the ignored
-`hil_logs/20260911T140235Z_co2_targeted/` directory. The first serial transcript
-SHA-256 is `7c5abcc7105168a3879bb4615dcfa584ad3c0989435a0906020d334001a36722`.
-This ledger preserves the compact result; raw artifacts are local, not a
-published download.
+The original local capture directory was
+`hil_logs/20260911T140235Z_co2_targeted/`. The recorded SHA-256 of the first
+transcript is `7c5abcc7105168a3879bb4615dcfa584ad3c0989435a0906020d334001a36722`.
+The raw files and temporary harness are outside Git.
 
 ## Earlier September Library Hardware Evidence
 
@@ -265,7 +250,7 @@ capture or cleanup prevents an overall verdict.
 
 | ID | Scenario and sequence | Expected behavior / retained hardware result |
 | --- | --- | --- |
-| F-01 | Sensor-present boot: `version`, `drv`, `dirty` | Successful initialization yields READY; existing persistent uncertainty survives. Failures remain precise and bounded. Historical CLI and September 11 `32dfb06` harness initialization/capability reads PASS from clean state. |
+| F-01 | Sensor-present boot: `version`, `drv`, `dirty` | Successful initialization yields READY. Pending uncertainty survives end/begin on the same instance only. Record it externally before reboot. Failures remain precise and bounded. Historical CLI and September 11 `32dfb06` harness initialization/capability reads PASS from clean state. |
 | F-02 | Diagnostic probe: `drv`, `probe`, `drv` | Probe must not change health counters/state. Historical CLI PASS. |
 | F-03 | Status: `status`, `drv` | Bounded result with tracked health; reading status can trigger a new measurement under the documented interval/age conditions. Historical `0x00` reads and trace PASS. |
 | F-04/F-05/F-06 | MV4/MV3 and PEC: `read`, `co2avg`, `co2fast`, `id`, `features` | Low-before-high paired reads; valid PEC or precise bounded error. Historical CLI PASS; September normal acquisition had one recovered MV3 NACK and no public sensor error. |
@@ -306,8 +291,8 @@ returned `NOT_SUPPORTED`; these guards passed without changing health counters.
 
 ### Physical Faults And Recovery
 
-All physical results in this table are historical H-54; they have not been
-repeated against the current source. Applications own fault injection,
+Unless identified separately, these results come from H-54. No fault
+injection was repeated for the December changes. Applications own fault injection,
 retry settings, deadlines and recovery cadence.
 
 | ID | Scenario and sequence | Retained result |
@@ -340,11 +325,13 @@ drv
 dirty
 ```
 
-These commands update health and can have measurement side effects: `status`
-can trigger a measurement when the interval is greater than 15 s and the last
-measurement is older than 10 s. `probe` is health-neutral. `recover` may issue
-bounded reset clocks; `resync` reads persistent configuration and only clears
-dirty state after successful verification.
+`version`, `drv` and `dirty` use local data. `buscheck` and `probe` access the
+bus without updating health. The measurement reads and stress tests use
+tracked transfers. `status`, `selftest` and `stress_mix` read status, which can
+trigger a measurement when the interval exceeds 15 s and the previous value
+is older than 10 s. During recovery, `recover` may issue bounded reset clocks.
+`resync` clears dirty state only after verifying current configuration coherence.
+Compare the values with the recorded baseline separately.
 
 The library defaults to one frame attempt. An application can explicitly set
 `readNackRetries` to 1..3 for MV3/MV4/status control-byte NACKs only, after

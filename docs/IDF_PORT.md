@@ -1,15 +1,15 @@
 # ESP-IDF integration guide
 
 The library is a C++17 ESP-IDF component for ESP32-S2 and ESP32-S3. The
-[component manifest](../idf_component.yml) requires ESP-IDF 6.0.1 or later;
-[CI](../.github/workflows/ci.yml) builds the native diagnostic example for both
+[component manifest](https://github.com/janhavelka/EE871-E2/blob/main/idf_component.yml) requires ESP-IDF 6.0.1 or later;
+[CI](https://github.com/janhavelka/EE871-E2/blob/main/.github/workflows/ci.yml) builds the native diagnostic example for both
 targets using ESP-IDF 6.0.1. Build and hardware results belong in the
 [validation matrix](EE871_E2_HARDWARE_VALIDATION_MATRIX.md); support metadata and
 a configured CI job do not establish hardware qualification for an application.
 
 ## Component and application boundary
 
-The root [CMakeLists.txt](../CMakeLists.txt) registers `src/EE871.cpp` and the
+The root [CMakeLists.txt](https://github.com/janhavelka/EE871-E2/blob/main/CMakeLists.txt) registers `src/EE871.cpp` and the
 public `include/` directory and requires C++17. The core has no Arduino or
 ESP-IDF dependencies. It implements E2 framing, PEC validation, bounded timing,
 identity and feature checks, persistent-write verification, and driver health.
@@ -22,20 +22,22 @@ The supplied framework adapters remain example code:
 
 | File | Purpose |
 | --- | --- |
-| [examples/idf/common/E2GpioTransport.h](../examples/idf/common/E2GpioTransport.h) | Native ESP-IDF GPIO, microsecond timing and cooperative post-write wait callbacks. |
-| [examples/idf/basic_bringup/main/main.cpp](../examples/idf/basic_bringup/main/main.cpp) | Native `app_main` diagnostic CLI with fixed command buffers and `stdio`. |
-| [examples/common/E2Transport.h](../examples/common/E2Transport.h) | Arduino GPIO adapter used by the Arduino examples. |
+| [examples/idf/common/E2GpioTransport.h](https://github.com/janhavelka/EE871-E2/blob/main/examples/idf/common/E2GpioTransport.h) | Native ESP-IDF GPIO, microsecond timing and cooperative post-write wait callbacks. |
+| [examples/idf/basic_bringup/main/main.cpp](https://github.com/janhavelka/EE871-E2/blob/main/examples/idf/basic_bringup/main/main.cpp) | Native `app_main` diagnostic CLI with fixed command buffers and `stdio`. |
+| [examples/common/E2Transport.h](https://github.com/janhavelka/EE871-E2/blob/main/examples/common/E2Transport.h) | Arduino GPIO adapter used by the Arduino examples. |
 
-The [IDF contract checker](../tools/check_idf_example_contract.py) compares
+The [IDF contract checker](https://github.com/janhavelka/EE871-E2/blob/main/tools/check_idf_example_contract.py) compares
 CLI help and checks command dispatch and maintenance guards. The
-[host CLI tests](../test/test_cli_contract.py) also exercise the numeric
+[host CLI tests](https://github.com/janhavelka/EE871-E2/blob/main/test/test_cli_contract.py) also exercise the numeric
 setters in both examples. The IDF implementation uses native IDF APIs.
 
 For `addr`, `interval`, `factor`, `filter`, `mode`, `offset` and `gain`, the bare
 command reads the setting. A write requires exactly one numeric argument and
 open maintenance admission. For example, `interval 200 300` produces a warning
 and leaves the stored interval unchanged. The driver still checks the range
-of a single value and whether the device supports the setting.
+of a single value and whether the device supports the setting. An admitted
+manual command can write immediately. Only the HIL runner asks for an
+additional confirmation.
 
 ## Build and flash the diagnostic example
 

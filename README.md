@@ -19,54 +19,40 @@ examples, and HIL validation evidence.
 - **Requested-delay bounds** - pure calculation from Config, without bus traffic
 - **HIL evidence tooling** - serial runner emits transcript, JSON, and Markdown reports
 
-## Release And Validation Status
+## Release and validation status
 
 The latest published release is
 [v1.1.0](https://github.com/janhavelka/EE871-E2/releases/tag/v1.1.0).
-This README describes the current source, including
-[Unreleased changes](CHANGELOG.md#unreleased); use the documentation at the
-release tag when consuming the published version.
-[CHANGELOG.md](CHANGELOG.md) covers migration, stricter startup/recovery,
-ordinary STOP timing, opt-in control-NACK retries, calibration guards, and
-persistent-write uncertainty.
+Use the [tagged README](https://github.com/janhavelka/EE871-E2/blob/v1.1.0/README.md)
+for that release. This guide describes the current source.
 
-Checked samples, cooperative quiet waits, latest-operation evidence,
-requested-delay bounds and the HIL admission correction are **Unreleased**.
-Use a pinned source commit for these features; package metadata still reads
-`1.1.0`, so the version string alone does not identify them. Rebuild consumers
-for the appended Config members and fixed driver storage. Existing positional
-Config bindings, error values and raw-read behavior retain their meaning;
-startup remains strict. See the [migration notes](CHANGELOG.md#unreleased).
+**Unreleased changes** include checked samples, cooperative post-write waits,
+persistent-operation evidence, requested-delay bounds and stricter CLI and
+serial-runner checks. Package metadata still reads `1.1.0`. Pin a commit and
+rebuild consumers for the appended `Config` fields and driver storage.
+See the [migration notes](CHANGELOG.md#unreleased).
 
-The completed implementation at `5c920d00b7065a906b8fae7f4bf751a42796e955`
-passed 134 native tests, 100 Python tests, required contracts/version checks,
-three Arduino builds, Doxygen, and all six CI jobs including native ESP-IDF
-6.0.1 S2/S3. Later audits and documentation-only revisions are recorded in the
-[software validation record](docs/EE871_E2_HARDWARE_VALIDATION_MATRIX.md#software-validation),
-with exact checked commits and CI links. Local native-IDF builds were NOT RUN
-because the SDK was unavailable; the corresponding CI builds passed.
+The [software validation record](docs/EE871_E2_HARDWARE_VALIDATION_MATRIX.md#software-validation)
+identifies tested revisions and CI runs. Historical ESP32-S3 bench results
+apply only to their recorded firmware and fixtures. Current-source hardware
+validation remains open for write faults, calibration, ESP32-S2 and native
+ESP-IDF runtime, waveform timing and long soaks.
 
-Hardware evidence applies only to the recorded revisions and fixtures.
-The September ESP32-S3 campaigns do not qualify these Unreleased additions.
-Persistent-write fault injection, supported calibration outcomes, ESP32-S2 and
-native-IDF runtime, external waveform timing and a completed long soak of the
-current source remain unqualified. The
-[validation matrix](docs/EE871_E2_HARDWARE_VALIDATION_MATRIX.md) retains all
-historical results, failed/incomplete verdicts and remaining coverage gaps.
+## E2 bus wiring
 
-## E2 Bus, Not Hardware I2C
-
-EE871-E2 uses GPIO-style open-drain E2 signaling. The library does not use
-Arduino `Wire`, ESP-IDF `driver/i2c_master`, or a hardware I2C peripheral.
+EE871-E2 uses GPIO-style open-drain E2 signaling. The core uses no hardware I2C
+peripheral, Arduino `Wire` or ESP-IDF `driver/i2c_master`.
 Applications provide `setScl`, `setSda`, `readScl`, `readSda`, and `delayUs`
 callbacks through `Config`.
 
-Provide external 4.7 kOhm to 100 kOhm pull-ups to a 3.6-5.2 V E2 bus supply.
-Use a bidirectional open-drain level shifter between that bus and a 3.3 V
-ESP32; do not rely on direct 5 V connection to ESP32 GPIO.
+Use external 4.7–100 kΩ pull-ups to a 3.6–5.2 V E2 bus rail and a
+bidirectional open-drain level shifter for a 3.3 V ESP32. The wired probe
+requires a 4.75–7.5 VDC supply. If one rail serves both functions, keep it
+within 4.75–5.2 V. Check the [pinout and electrical limits](docs/EE871_E2_Protocol_and_Register_Map.md#2-physical-layer-wiring--electrical-levels)
+for the ordered E2 model.
 
-`Config::deviceAddress` is the 0-7 E2 protocol address encoded into the E2
-control byte. It is not an ESP-IDF or Arduino I2C device address.
+`Config::deviceAddress` selects the E2 address (0–7) encoded in bits 3–1 of
+the control byte.
 
 ## Installation
 
@@ -80,11 +66,12 @@ lib_deps =
 ```
 
 For the Unreleased APIs described here, replace `v1.1.0` with a tested full
-commit SHA, such as `5c920d00b7065a906b8fae7f4bf751a42796e955`.
+commit SHA, such as `06cc0dd2adc64ffbe5cdf281ccaa0ed5a9d2c44b`.
 
 ### Manual
 
-Copy `include/EE871/` and `src/` to your project.
+Copy `include/EE871/` and `src/EE871.cpp` into your project. Add `include/`
+to the compiler's header search path and compile the source with C++17.
 
 ### ESP-IDF
 
@@ -96,6 +83,10 @@ ESP-IDF example uses GPIO callbacks, not `driver/i2c_master`.
 
 ## Quick Start
 
+This ESP32 Arduino sketch checks initialization. It uses GPIO7 for clock
+and GPIO6 for data, matching [the example board](https://github.com/janhavelka/EE871-E2/blob/main/examples/common/BoardConfig.h).
+Adapt the pins and level shifting for your board.
+
 ```cpp
 #include <Arduino.h>
 #include "EE871/EE871.h"
@@ -105,7 +96,7 @@ struct E2BusPins {
   int sda;
 };
 
-static E2BusPins bus{9, 8};
+static E2BusPins bus{7, 6};  // SCL, SDA
 
 static void setScl(bool level, void* user) {
   auto* pins = static_cast<E2BusPins*>(user);
@@ -165,11 +156,15 @@ void loop() {
 }
 ```
 
-This quick start checks transport setup, the EE871 group/subgroup, CO2
-capability, and a complete, valid feature-cache read. `readCo2Fast()` and
-`readCo2Average()` are raw MV3/MV4 reads: they do not check status, warm-up,
-freshness, or the product-specific valid ppm range. They retain their raw
-contract, including successful transfers while sensor status reports an error.
+`begin()` verifies the EE871 group, subgroup, CO2 capability and feature
+bytes. `tick()` records time for diagnostics. The application schedules reads
+and accounts for the probe's 5–10 s power-up warm-up.
+
+### Choosing a CO2 read
+
+`readCo2Fast()` and `readCo2Average()` read raw MV3 and MV4 values. A transfer
+can succeed while the sensor reports an error. Neither read checks status,
+warm-up, freshness or the product's ppm range.
 
 For explicit value/status composition, use `readCo2FastSample()` or
 `readCo2AverageSample()`. Each reads the value low byte then high byte, followed
@@ -180,6 +175,8 @@ the next measurement and reset the interval counter only when the global
 interval exceeds 15 s and the previous value is older than 10 s (AN1611-1
 sections 4 and 10). Value-before-status ordering does not prove that a fresh
 conversion occurred.
+
+Use this snippet inside your sampling function with the Unreleased API.
 
 ```cpp
 // The owner applies warm-up, cadence and freshness policy before this call.
@@ -223,15 +220,12 @@ whose capability is absent. `readAutoAdjustStatus()` requires advertised
 auto-adjust support and rejects reserved result bits instead of decoding
 unsupported register replies as a running adjustment.
 
-Startup is strict: failed initialization from UNINIT returns its precise status,
-leaves UNINIT and installs no partial capability cache. Calling `begin()` on an
-active session returns `ALREADY_INITIALIZED` without changing that session.
-NACK, PEC, timeout, stuck lines and wrong identity are never converted into
-successful startup or confirmed
+A failed `begin()` from UNINIT returns the precise failure and leaves the
+driver uninitialized with no partial capability cache. Calling `begin()` on
+an active session returns `ALREADY_INITIALIZED` without changing the session.
+NACK, PEC, timeout, stuck lines and wrong identity do not establish device
 absence. `DEVICE_NOT_FOUND` remains reserved for compatibility. Applications
-needing hot-plug startup own a bounded schedule for retrying `begin()`; the
-driver adds no recurring retry policy. Persistent uncertainty and latest
-operation evidence survive both successful and failed initialization.
+own the retry schedule for hot-plug startup.
 
 Offset/gain helpers first check CO2 support in `0x03`; calibration-point reads
 check `0x04`. Each call adds one volatile pointer update and one byte read.
@@ -262,12 +256,14 @@ health event: clean value/status uses three successful tracked reads, and
 supported error detail adds a pointer write and read. `CO2_SENSOR_ERROR` is a
 sensor-domain result and does not add a transport failure. Existing retry
 rules and sticky diagnostics apply to each frame, without replaying the whole
-sample. `BUSY` means auto adjustment is already
-running and must become idle before the requested operation. `IN_PROGRESS`
-remains reserved and neutral for health.
-`Config::offlineThreshold = 0` is normalized to one failed operation. Failed
-`begin()` and `end()` paths clear stale runtime/cached feature state so later
-diagnostics do not report old sensor capabilities.
+sample.
+
+The driver returns `BUSY` for an adjustment still running at start or resync.
+The example CLIs also use `BUSY` when a maintenance guard blocks a write.
+`IN_PROGRESS` remains reserved and neutral for health.
+`Config::offlineThreshold = 0` is normalized to one failed operation.
+Session success and failure totals saturate at the maximum `uint32_t` value.
+`end()` resets runtime health and clears cached capabilities.
 
 OFFLINE is latched. Ordinary bus reads and writes return the last precise
 tracked failure immediately, without touching the E2 lines or changing health
@@ -277,7 +273,7 @@ counters. Such replies retain the error code and detail but use the message
 Parameter and capability guards still run first and may return their own errors.
 `probe()` and `busReset()` may still inspect/reset the bus without changing health
 or clearing the latch; `resyncPersistentConfig()` is blocked until recovery.
-`recover()` is the only path back to READY: it performs a bounded reset and
+Within the session, only `recover()` restores READY. It resets the bus and
 validates group, subgroup, and CO2 capability, atomically refreshes feature
 flags, then records the complete recovery as one health event.
 A failed recovery clears all cached capabilities and latches OFFLINE even if
@@ -304,7 +300,7 @@ Ordinary read and volatile custom-pointer write STOPs use `bitTimeoutUs`
 for direct custom-memory writes, and each SCL release during explicit bus
 reset, which may encounter a pending flash commit. It defaults to 350,000 us
 and accepts 300,000..5,000,000 us, bounded by the write-delay safety limits.
-[AN1611-1](https://www.epluse.com/fileadmin/data/product/application_note/E2-Interface-CO2.pdf)
+[AN1611-1](https://github.com/janhavelka/EE871-E2/blob/main/docs/EE871_E2_CO2_interface_AN1611-1.pdf)
 section 5/page 5 assigns the 150 ms single-byte or 300 ms interval-pair flash
 extension to direct writes (0x10 at device address 0). Sections 7.1-7.2/page 8
 identify 0x50 as a read-pointer update, which does not justify a flash wait.
@@ -346,7 +342,7 @@ application; no background task or asynchronous engine is introduced.
 
 ### Programmatic requested-delay bounds
 
-`EE871::operationTimingBound(config, kind, out, target, count)` calculates the
+`EE871::EE871::operationTimingBound(config, kind, out, target, count)` calculates the
 **sum of maximum requested protocol waits/delays under the configured callback
 contract**, in `OperationTimingBound::requestedDelayUs` (`uint64_t`). The static
 query works before `begin()`, including with null transport callbacks. It shares
@@ -382,7 +378,7 @@ values:
 | --- | --- |
 | `CONTROL_READ` | Target is a supported main-command nibble. Status/MV3/MV4 include configured control-NACK retries; identity/custom reads do not. Count is one. |
 | `CUSTOM_POINTER`, `CUSTOM_WRITE` | Target is a custom address 0..255; count is one. `CUSTOM_WRITE` includes verification and handles the special interval-byte path at `0xC6`/`0xC7`. |
-| `CUSTOM_READ` | Target is a custom address 0..255; count is 1..`256 - target`, including the initial pointer update. |
+| `CUSTOM_READ` | Target is a custom address 0..255. Count is 1..`256 - target` data bytes. The bound adds one pointer update separately. |
 | All other selectors | Target is zero and count is one; the selected operation has a fixed size. |
 
 Unknown selectors, zero count, non-unit counts for fixed operations and
@@ -455,8 +451,6 @@ before publishing a result. At minimum accepted settings (low/high 100/100 us,
 START/STOP holds 4 us, bit/byte 1/1891 us, flash 300000 us, zero quiet waits),
 ordinary read, pointer and resync bounds are 5,901, 7,792 and 3,740,764 us.
 
-The library never owns GPIO pins or an I2C/Wire instance. Applications provide `setScl`, `setSda`, `readScl`, `readSda`, and `delayUs` callbacks.
-
 ## Optional Control-NACK Retries
 
 `Config::readNackRetries` defaults to 0. Set it to 1, 2, or 3 to permit that
@@ -501,22 +495,27 @@ overhead; applications must admit an adequate whole-operation time budget.
 
 ## Persistent Configuration Writes
 
-Persistent writes can change hardware before a final ACK, STOP, or readback
-fails. Multi-byte writes are also not bus-atomic: a low byte can commit before
-the high byte fails. These cases mark configuration dirty, including direct
-single-byte and raw custom-memory writes. Interrupted PEC transmission is
-conservatively uncertain; a definite final PEC NACK does not mark a previously
-clean single-byte write dirty.
+A write can take effect even if the final ACK, STOP or readback fails.
+Offset, gain and part-name writes commit and verify each byte separately,
+so a failure can leave a partial update. The global interval is different.
+The device commits `0xC6` and `0xC7` together after both bytes arrive.
+
+Uncertain writes mark configuration dirty, including single-byte and raw
+custom writes. Interrupted PEC transmission is uncertain. A definite final
+PEC NACK leaves a previously clean single-byte write clean.
 
 Use `persistentConfigDirty()` and `persistentConfigDirtyError()` to detect the
 condition and retrieve the original failing `Status`. `SettingsSnapshot`
-includes the same diagnostics. Every uncertain target remains recorded across
-further failures, recovery, and end/begin. `resyncPersistentConfig()` checks the
-global interval, advertised offset/gain and part-name fields, and all pending
-registers, including stored address/mode/status validation. Missing support for
+includes the same diagnostics. Pending targets and latest-operation evidence
+live in the driver instance and survive recovery and `end()`/`begin()`.
+Preserve intent and baselines externally across a reboot.
+
+`resyncPersistentConfig()` checks the global interval, advertised offset/gain
+and part-name fields, and all pending registers, including stored
+address/mode/status validation. Missing support for
 a pending calibration or part-name register prevents resync. Raw targets get
 readability checks; resync does not validate every raw register's meaning.
-Only a complete successful readback clears dirty state. Budget up to 256
+Only a successful `resyncPersistentConfig()` clears dirty state. Budget up to 256
 pending-target pointer/read pairs, plus baseline, capability and status checks;
 this is a maintenance API.
 
@@ -590,7 +589,8 @@ successful current-state coherence. `operation` prints the latest operation,
 requested/observed byte evidence and its original result without bus traffic,
 health updates or state changes.
 
-Both CLIs admit maintenance writes only while persistent state is clean and
+A valid manual CLI setter can write immediately when submitted. Both CLIs
+admit maintenance writes only while persistent state is clean and
 the retained operation has no possibly affected byte lacking matching
 readback. Any possible address-write effect also blocks further mutations
 until an application-owned candidate-session decision. `recover` and `resync`
@@ -627,7 +627,8 @@ on the same `EE871` instance recursively.
 - Diagnostics: `probe`, `recover`, `resyncPersistentConfig`, `busReset`,
   `checkBusIdle`, `persistentConfigDirty`, `persistentConfigDirtyError`,
   `getLastPersistentOperation`, pure `operationTimingBound`
-- Identification: `readGroup`, `readSubgroup`, `readFirmwareVersion`, `readE2SpecVersion`
+- Identification: `readGroup`, `readSubgroup`, `readAvailableMeasurements`,
+  `readFirmwareVersion`, `readE2SpecVersion`
 - Measurements: `readStatus`, raw `readCo2Fast` / `readCo2Average`, checked
   `readCo2FastSample` / `readCo2AverageSample`, `readErrorCode`
 - Custom memory/config: `customRead`, `customWrite`, `writeMeasurementInterval`, bus address, filter, operating mode, auto-adjust, calibration helpers
@@ -638,16 +639,11 @@ on the same `EE871` instance recursively.
 
 ## Examples
 
-- `examples/01_basic_bringup_cli/` - Interactive CLI for testing
-  - Status/error output decodes CO2 error-code names when the feature is
-    available.
-- `examples/idf/basic_bringup/` - ESP-IDF GPIO E2 diagnostic/basic bring-up CLI using
-  `examples/idf/common/E2GpioTransport.h`, with the same user-visible command
-  surface and diagnostics as the Arduino CLI. This example owns GPIO setup for
-  bring-up and diagnostics; production applications should integrate the E2
-  callbacks into their own GPIO or bus manager and externally serialize access
-  if multiple tasks can touch the same `EE871` instance or E2 lines. EE871-E2
-  uses GPIO-style E2 signaling, not ESP-IDF `driver/i2c_master` or hardware I2C.
+The [Arduino](https://github.com/janhavelka/EE871-E2/blob/main/examples/01_basic_bringup_cli/main.cpp) and
+[native ESP-IDF](examples/idf/basic_bringup/README.md) examples are
+interactive bring-up tools. They share the command set. Each example owns
+its GPIO setup. Production applications must serialize shared driver and
+bus access.
 
 The `sniff` command in both diagnostic CLIs decodes synchronously inside the
 transport callbacks. Its console output perturbs E2 timing, so do not use
@@ -657,12 +653,11 @@ Both CLIs expose explicit `co2fastsample` and `co2avgsample` diagnostics with
 per-step evidence. These commands read status and can trigger the next
 measurement under the conditions above. Existing `read`, `co2fast` and
 `co2avg` commands remain raw; automated HIL/soak plans do not add checked reads.
-See the [manual checked-command guide](docs/EE871_E2_HIL_RUNNER.md#manual-checked-co2-diagnostics)
-and [native IDF example guide](examples/idf/basic_bringup/README.md).
+See the [manual checked-command guide](docs/EE871_E2_HIL_RUNNER.md#manual-checked-co2-diagnostics).
 
 ## Building And Validation
 
-The Arduino example environments in [platformio.ini](platformio.ini) pin
+The Arduino example environments in [platformio.ini](https://github.com/janhavelka/EE871-E2/blob/main/platformio.ini) pin
 pioarduino `platform-espressif32` `55.03.311` (Arduino-ESP32 `3.3.11`, IDF
 libraries `5.5.5`). Consuming applications choose their own platform pin;
 the framework-neutral core does not depend on Arduino USB.
@@ -674,62 +669,38 @@ The S3 flash/PSRAM settings in this repository describe the tested 4 MB flash /
 build-only compatibility check; it does not check out or build that consuming
 application. The Unreleased library source builds under both platform pins.
 
-On Windows, use `.\scripts\pio.cmd` in place of `pio`; it selects the existing
-VS Code-managed PlatformIO installation.
+On Windows, use `.\scripts\pio.cmd` in place of `pio` to select the VS Code
+installation. See [Contributing](CONTRIBUTING.md#validation) for the full
+test and contract checks and the [ESP-IDF guide](docs/IDF_PORT.md) for the
+native ESP32-S2/S3 builds.
 
 ```bash
 pio test -e native
 pio run -e ex_bringup_s3
 pio run -e ex_bringup_s2
 pio run -e compat_tunnelmonitor_s3
-python tools/check_core_timing_guard.py
-python tools/check_cli_contract.py
-python tools/check_idf_example_contract.py
-python scripts/generate_version.py check
-python -m unittest discover -s test -p "test_*.py"
-doxygen Doxyfile
 ```
 
-GitHub Actions builds the native ESP-IDF example for ESP32-S3 and ESP32-S2 on
-ESP-IDF v6.0.1. To reproduce those builds locally from the repository root:
+### Serial validation
+
+Preview the default non-persistent plan with
+`python tools/ee871_hil_runner.py --dry-run`. A dry run records INCOMPLETE.
+For a live run, install `pyserial`, flash the intended example, leave the CLI
+input empty and close other serial monitors. **The initial newline submits
+any buffered command, including a write.** Replace `COM7` with the attached port.
 
 ```bash
-idf.py -C examples/idf/basic_bringup set-target esp32s3 build
-idf.py -C examples/idf/basic_bringup set-target esp32s2 build
+python tools/ee871_hil_runner.py --port COM7
 ```
 
-Use the [validation matrix](docs/EE871_E2_HARDWARE_VALIDATION_MATRIX.md) for the
-current evidence ledger and remaining per-board validation gaps. The
-[HIL runner guide](docs/EE871_E2_HIL_RUNNER.md) provides the safe CLI recipe
-and explicit opt-ins for persistent writes and physical fault tests.
+The runner records a transcript plus JSON and Markdown summaries. See the
+[HIL guide](docs/EE871_E2_HIL_RUNNER.md) for dependencies, expected fixture
+capabilities, operator fault tests and persistent maintenance. Persistent
+plans can change sensor settings and require explicit opt-in and confirmation.
 
-For repeatable serial HIL evidence, build and upload the diagnostic CLI, then
-run:
-
-```bash
-python tools/ee871_hil_runner.py --port COMx
-python tools/ee871_hil_runner.py --port COMx --include-extended
-python tools/ee871_hil_runner.py --port COMx --include-niche
-python tools/ee871_hil_runner.py --port COMx --include-unplug-replug
-python tools/ee871_hil_runner.py --port COMx --include-persistent-writes --confirm-persistent-writes
-```
-
-The default runner sequence is non-persistent and records `version`, `help`,
-`probe`, `read`, `selftest`, `drv`, `dirty`, `stress 50`, final `drv`, and
-final `dirty`. It writes a raw transcript, `summary.json`, and `summary.md`.
-The optional non-persistent niche plan adds identity/capability, parameter
-guard, GPIO/E2 diagnostics, trace/sniffer, and mixed-stress coverage.
-Dry-runs never report hardware `PASS`; acknowledging an operator prompt alone
-is review-required and is not automatically promoted to PASS. Separately
-reviewed manual fault evidence can be recorded in the hardware matrix.
-
-Core retries are disabled by default and can be explicitly enabled as described
-above. The example configuration retains that default. The separate soak harness
-may retry only a scheduled MV3/MV4 control-byte `NACK` once after a configurable
-delay (default 1,500 ms) and records the original attempt, retry, and
-`SCHEDULED_CONTROL_NACK_RECOVERED` outcome. This is application-level cadence
-policy, not hidden driver behavior. The result name deliberately does not infer
-why the sensor NACKed.
+The examples leave driver retries disabled. The separate soak tool may retry
+one fully framed scheduled MV3/MV4 control-byte NACK after 1,500 ms by
+default. It records both attempts. A missing prompt fails the run.
 
 ## Documentation
 
@@ -741,9 +712,10 @@ why the sensor NACKed.
 - [Protocol and register map](docs/EE871_E2_Protocol_and_Register_Map.md) - E2 timing, transactions, and EE871 registers.
 
 Generate the API reference with `doxygen Doxyfile`, then open
-`docs/doxygen/html/index.html`. Generated HTML is ignored by Git; public header
-comments and the maintained guides are its source.
+`docs/doxygen/html/index.html`. Doxygen uses public header comments and
+the maintained guides. Links to source files and vendor PDFs open the
+public repository. Git ignores the generated HTML.
 
 ## License
 
-MIT License. See [LICENSE](LICENSE).
+MIT License. See [LICENSE](https://github.com/janhavelka/EE871-E2/blob/main/LICENSE).

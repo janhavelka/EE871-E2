@@ -51,6 +51,9 @@ final implementation commit. Fix failures without weakening checks. The
 existing workflow runs on main/master pushes and pull requests; it has no
 manual dispatch trigger.
 
+The Python suite also compiles host fixtures. Put a C++17-capable `g++`
+on PATH before running it.
+
 ```bash
 python scripts/generate_version.py check
 python tools/check_core_timing_guard.py

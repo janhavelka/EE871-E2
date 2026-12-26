@@ -34,8 +34,12 @@ reads. Keep such unexpected observations separate from a harness PASS.
 Build and flash the intended example before attaching the runner. On Windows,
 use the repository PlatformIO wrapper, for example
 `.\scripts\pio.cmd run -e ex_bringup_s3`; build environments and platform pins
-are defined in [platformio.ini](../platformio.ini). Close other serial monitors
+are defined in [platformio.ini](https://github.com/janhavelka/EE871-E2/blob/main/platformio.ini). Close other serial monitors
 so the runner owns the port.
+
+**Leave the CLI input empty before attaching any of the three tools.**
+The first newline submits any buffered command, including a valid persistent
+write. A non-persistent plan cannot prevent an earlier command from running.
 
 Live serial tools require `pyserial` in the active Python environment. Dry
 runs and parser tests use the Python standard library.
@@ -61,8 +65,9 @@ dirty
 ```
 
 `probe` is health-neutral. `read`, `selftest`, and `stress` contain tracked E2
-operations and can change health counters. A normal safe run requires clean
-persistent state.
+operations and can change health counters. `selftest` also reads status,
+which can trigger a measurement under the conditions below. A normal run
+requires clean persistent state.
 
 | Argument | Purpose / default |
 |---|---|
@@ -77,8 +82,8 @@ persistent state.
 | `--dry-run` | Writes the planned artifacts without opening serial; verdict is INCOMPLETE. |
 
 On attachment, the tools open the port with DTR/RTS deasserted and send
-`\ndirty\n` once. The leading newline ends any partial command. The `dirty`
-command reads cached state without E2 traffic. Synchronization requires a
+`\ndirty\n` once. The `dirty` command itself reads cached state without E2
+traffic. Synchronization requires a
 `=== Persistent Config Dirty State ===` section containing the dirty flag,
 error code and detail, error message and resync flag, followed by a
 newline-terminated prompt. Extra records between the section title and its
@@ -156,8 +161,20 @@ probe/read/selftest cycles, and recovery/health/dirty checks. Use
 `--include-niche` adds identity/configuration reads, parameter guards,
 GPIO/E2 diagnostics, trace/sniffer checks, and `stress_mix 500`. Guard commands
 fail before writing. Neither plan writes calibration, address, interval,
-filter, factor, part name, or operating mode. Timing points below the supported
-100 us half-cycle minimum are characterization only.
+filter, factor, part name, or operating mode.
+
+The niche plan targets a specific fixture. It expects one compatible EE871,
+`Available=0x08`, clear CO2 status, and readable error code, serial number,
+part name, address, interval, factor and filter. It expects `mode` to return
+`NOT_SUPPORTED`. A different capability set can fail this plan even when
+the driver handles it correctly. Inspect the scan output to confirm which
+address responded. The `--address` option only records metadata.
+
+The `timing` diagnostic tries equal low and high periods of 995, 500, 250,
+200, 150 and 100 µs, with 10 µs setup.
+The runner checks for a summary and at least one successful identity and
+PEC validation. Review the individual results for failed settings. Measuring
+waveform timing requires external instrumentation.
 
 ## Serial Framing Discriminator
 
@@ -171,9 +188,12 @@ python tools/ee871_serial_discriminator.py --port COM7 `
   --expected-library-version 1.1.0
 ```
 
-Set `--expected-library-version`, `--expected-arduino-version`, and
-`--expected-idf-version` to the versions actually flashed when exact version
-checks are required. This run does not qualify E2 signaling or sensor behavior.
+Choose a new or empty `--run-dir`. Version checks match fields printed by
+`version`. Both examples report the EE871 library version. Only the Arduino
+example also reports the Arduino and underlying IDF versions, so omit
+`--expected-arduino-version` and `--expected-idf-version` on the native IDF
+CLI. Record the firmware commit separately because unreleased builds can
+share the `1.1.0` version string.
 
 ## Soak and Scheduled NACK Policy
 
@@ -190,7 +210,13 @@ Use `--sample-interval-seconds`, `--stress-period-minutes`, and `--stress-count`
 to change these. Status reads can trigger another measurement only when the
 global interval is >15 s and the previous measurement is >10 s old.
 
-The harness has a separate, narrowly scoped retry policy:
+If supplied, `--run-dir` must be new or empty. Preflight expects the EE871
+identity and `Available=0x08`, records the measurement interval and runs
+`stress_mix` with at most 100 operations. Periodic and final stress groups
+use the full configured count. The final group checks the interval against
+the preflight value.
+
+The harness has a separate, narrowly scoped retry policy.
 
 - Only scheduled `co2fast` or `co2avg` commands are eligible.
 - The failed attempt must end at a prompt (`wait_reason=prompt`) and contain
@@ -229,7 +255,9 @@ finalization writes `summary.json` and removes the redundant checkpoint.
 
 ## Persistent Maintenance
 
-Persistent plans require explicit flags and a live confirmation:
+Manual CLI setters can write immediately when admission is open. The
+confirmation below applies to the HIL runner. A live persistent plan
+requires explicit flags and an interactive confirmation.
 
 ```powershell
 python tools/ee871_hil_runner.py --port COM7 `
@@ -310,8 +338,9 @@ command. Recovery and coherence resync retain the operation record, so they
 cannot silently reopen admission after an uncertain write. Existing runtime
 confirmation and the host campaign failure latch remain separate requirements.
 
-The latest record survives ordinary reads, recovery, end/begin and resync, but
-the next outer core mutation, including a rejected call, replaces it. Core
+Within one driver instance, the record survives reads, recovery, end/begin
+and resync. A reboot loses this RAM record. The next outer core mutation,
+including a rejected call, replaces it. Core
 writes still permit accumulating multiple pending targets; the record is not
 a history or a replacement for the existing dirty bitmap. The application must
 keep its baseline, requested values and admission decision across operations.
@@ -338,9 +367,10 @@ accepting a maintenance result.
 
 `--include-unplug-replug`, `--include-stuck-line`, and `--include-power-cycle`
 insert operator prompts. At each prompt, enter `done` after applying/restoring
-the requested fault, `skip` to skip, or `abort` to stop. The tools do not induce
-faults themselves. Operator steps require review unless a detected failure
-takes precedence.
+the requested fault. `skip` skips only that prompt. Subsequent checks still
+run, including checks for the requested fault. Use `abort` to stop the run.
+The tools do not induce faults themselves. Operator steps require review
+unless a detected failure takes precedence.
 
 ## Artifacts and Verdicts
 

@@ -34,9 +34,11 @@ explains component dependencies, GPIO callbacks and FreeRTOS wait behavior.
 
 ## Commands and limits
 
-Type `help` for the commands, which match the Arduino bring-up CLI. The
-[HIL/CLI guide](../../../docs/EE871_E2_HIL_RUNNER.md) describes the detailed command,
-confirmation and evidence rules:
+Type `help` for the command list. A valid manual setter can write as soon
+as you press Enter. The confirmation prompt described in the
+[HIL guide](../../../docs/EE871_E2_HIL_RUNNER.md#persistent-maintenance)
+applies to the host runner. Leave the input line empty before a host tool
+connects because its first newline submits buffered input.
 
 - `read`, `co2fast` and `co2avg` return raw values. `co2fastsample` and
   `co2avgsample` also read sensor status after the value; status can trigger

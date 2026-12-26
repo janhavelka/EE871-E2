@@ -68,8 +68,17 @@ struct ReadRetryDiagnostics {
 
 /// Outer public persistent mutation; nested byte writes keep this identity.
 enum class PersistentOperation : uint8_t {
-  NONE, CUSTOM_WRITE, MEASUREMENT_INTERVAL, PART_NAME, BUS_ADDRESS,
-  CO2_INTERVAL_FACTOR, CO2_FILTER, OPERATING_MODE, AUTO_ADJUST, CO2_OFFSET, CO2_GAIN
+  NONE,                 ///< No persistent operation has been requested.
+  CUSTOM_WRITE,         ///< customWrite() includes both bytes for an interval target.
+  MEASUREMENT_INTERVAL, ///< writeMeasurementInterval() targets the 0xC6/0xC7 pair.
+  PART_NAME,            ///< writePartName() targets all 16 bytes.
+  BUS_ADDRESS,          ///< writeBusAddress() leaves the active session address unchanged.
+  CO2_INTERVAL_FACTOR,  ///< writeCo2IntervalFactor() targets 0xCB.
+  CO2_FILTER,           ///< writeCo2Filter() targets 0xD3.
+  OPERATING_MODE,       ///< writeOperatingMode() targets 0xD8.
+  AUTO_ADJUST,          ///< startAutoAdjust() requests calibration. Completion is separate.
+  CO2_OFFSET,           ///< writeCo2Offset() targets the signed offset at 0x58/0x59.
+  CO2_GAIN              ///< writeCo2Gain() targets the raw gain at 0x5A/0x5B.
 };
 
 /// Aggregate evidence about the requested register bytes, not physical outcomes.

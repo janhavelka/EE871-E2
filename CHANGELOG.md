@@ -51,18 +51,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Consolidated documentation around the README, integration/protocol guides
-  and validation matrix. Completed implementation prompts and branch audits
-  are archived in Git history. Software verification and historical hardware
-  evidence retain separate commit identities and limits.
-- Removed duplicate chapter notes, generated PDF transcriptions and the
-  out-of-scope wireless-system guide. Kept the five wired-E2 source PDFs and
-  folded useful reference notes into the protocol guide. IDF example setup
-  links to the maintained integration and command contracts.
+- Updated the [protocol guide](docs/EE871_E2_Protocol_and_Register_Map.md)
+  with separate probe and pull-up supplies, per-frame ACK and PEC checks,
+  and paired interval writes. The README uses the example wiring.
+- Documented the empty CLI input requirement for live serial tools and
+  the fixture assumptions behind HIL and soak verdicts.
 - Unified author, copyright and contact metadata: THYMOS Solution s.r.o., Jan Havelka, info@thymos.cz.
 
 ### Fixed
 
+- Fixed links in the generated Doxygen reference to guide sections, project
+  files and vendor documents.
 - Serial synchronization waits for a complete dirty-state response and its
   prompt even when a previous error is queued. Scheduled soak retries require
   a fully framed control-byte NACK. A missing prompt or conflicting replies
@@ -72,10 +71,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or interrupt preserves the original failure and completed command results.
 - The ESP-IDF example rejects extra arguments to `addr`, `interval`, `factor`,
   `filter`, `mode`, `offset` and `gain` before calling a persistent setter.
-- Stop recompiling the Arduino framework on every PlatformIO build:
-  `generate_version.py` also runs as a `post:` script and adds the build time
-  and commit to project sources only. Without the `post:` entry it warns and
-  keeps the old global defines.
+- PlatformIO now applies build timestamps and commit metadata only to
+  project sources in the `post:` phase, avoiding repeated framework builds.
+  A failed Git status check reports `unknown`.
 - HIL persistent admission now requires a complete successful current target
   baseline and fresh clean diagnostics for interval/offset/gain writes,
   including explicit values. Failed or incomplete maintenance responses latch
@@ -94,6 +92,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Host serial commands reject short writes and use bounded response completion
   without a separate serial drain. The Arduino CLI prompt no longer flushes
   USB output, which could discard pending text during transient disconnects.
+
+### Removed
+
+- Archived completed prompts, audits, duplicate chapter notes, PDF transcriptions
+  and the wireless-system guide in Git history. The [documentation index](docs/README.md)
+  links the maintained guides, five wired-E2 sources and validation record.
+- Removed unused example logging and diagnostic options, duplicate trace state
+  and the unused serial-idle completion path. Live commands require a prompt.
+  The public driver API and runner command-line options are unchanged by this cleanup.
 
 The [software validation record](docs/EE871_E2_HARDWARE_VALIDATION_MATRIX.md#software-validation)
 identifies tested commits, local checks and terminal CI runs. These changes add
