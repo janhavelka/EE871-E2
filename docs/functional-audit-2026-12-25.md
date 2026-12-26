@@ -10,6 +10,7 @@ exercise the serial tools with fake ports.
 | --- | --- | --- |
 | 1 | Synchronization waits for the complete dirty-state section and its own prompt. | `test_cli_sync_requires_a_complete_dirty_frame`, `test_main_keeps_sync_reply_out_of_version` |
 | 2 | A missing prompt fails the soak. Only a framed control-byte NACK can enter the scheduled retry path. | `test_soak_missing_prompt_never_retries`, `test_soak_framed_nack_retry_outcomes` |
+| 3 | Serial failures retain the three HIL reports, including prior results, interrupted write evidence and any secondary close failure. | `test_main_reports_open_and_sync_failures`, `test_main_reports_command_and_close_failures`, `test_main_preserves_interrupted_dynamic_write` |
 
 ## Findings review · 2026-12-26
 

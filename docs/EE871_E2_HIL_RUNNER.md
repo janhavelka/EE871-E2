@@ -340,7 +340,8 @@ takes precedence.
 
 ## Artifacts and Verdicts
 
-Each HIL invocation creates a timestamped directory containing:
+After argument validation and any required runtime confirmation, the HIL
+runner creates a timestamped directory for three reports.
 
 - `serial_transcript.txt`: serial responses and command results.
 - `summary.json`: metadata, parsed state, counts, verdict, and compact command
@@ -348,6 +349,17 @@ Each HIL invocation creates a timestamped directory containing:
   `parsed_state.maintenance` keeps target baselines and expected values separate
   from later observations and retains the first campaign failure.
 - `summary.md`: readable summary and artifact index.
+
+If the output directory remains writable, the runner also writes these
+reports after a serial open, synchronization, command I/O or close failure.
+It stops sending commands and returns FAIL (exit 1). The reports retain
+completed results and the failing phase. If closing the port also fails,
+the original failure and the cleanup error are both recorded.
+
+An I/O error during a destructive send leaves its outcome uncertain.
+Check the planned and resolved command, baseline, expected value and any
+readback before deciding how to proceed. The runner never repeats the
+write automatically.
 
 Record the exact firmware/library commits, retry settings, board, sensor
 serial/part, wiring, supply, pull-ups, level shifter, and conditions with the
@@ -359,7 +371,7 @@ out of maintained documentation.
 | Verdict | Meaning | Exit code |
 |---|---|---:|
 | PASS | Every selected automated command met parser expectations. | 0 |
-| FAIL | Timeout or detected status, selftest, stress, health, or dirty-state failure. | 1 |
+| FAIL | Serial failure, timeout or detected status, selftest, stress, health, or dirty-state failure. | 1 |
 | OPERATOR_REVIEW_REQUIRED | Operator evidence needed or expected token missing. | 2 |
 | INCOMPLETE | Dry run, skipped steps, no results, or remaining incomplete outcomes. | 3 |
 

@@ -67,6 +67,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   prompt even when a previous error is queued. Scheduled soak retries require
   a fully framed control-byte NACK. A missing prompt now fails the soak even
   if a subsequent sample succeeds.
+- HIL serial failures now produce a failed run with the transcript and both
+  summaries. A close error preserves the original failure and completed
+  command results.
 - Stop recompiling the Arduino framework on every PlatformIO build:
   `generate_version.py` also runs as a `post:` script and adds the build time
   and commit to project sources only. Without the `post:` entry it warns and

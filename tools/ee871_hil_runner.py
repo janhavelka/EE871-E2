@@ -818,6 +818,15 @@ def sync_reply_complete(text: str) -> bool:
     return not capture_integrity_errors(CLI_SYNC_COMMAND, section)
 
 
+class SerialReadError(OSError):
+    """Keep the original I/O error and the response received before disconnect."""
+
+    def __init__(self, error: OSError, raw: str):
+        super().__init__(str(error))
+        self.error = error
+        self.raw = raw
+
+
 def read_until_ready(
     ser: object,
     timeout_s: float,
@@ -834,8 +843,13 @@ def read_until_ready(
     chunks: list[str] = []
 
     while time.monotonic() < deadline:
-        pending = int(getattr(ser, "in_waiting", 0) or 0)
-        data = ser.read(pending or 1)
+        try:
+            pending = int(getattr(ser, "in_waiting", 0) or 0)
+            data = ser.read(pending or 1)
+        except OSError as exc:
+            if chunks:
+                raise SerialReadError(exc, "".join(chunks)) from exc
+            raise
         if data:
             chunks.append(decode(data))
             data_seen = True
@@ -1399,9 +1413,10 @@ def write_summary_md(
 def open_serial(args: argparse.Namespace) -> object:
     try:
         import serial  # type: ignore
-    except ImportError:
-        print("pyserial is required for real serial HIL runs. Install it with: python -m pip install pyserial", file=sys.stderr)
-        raise SystemExit(2)
+    except ImportError as exc:
+        message = "pyserial is required for real serial HIL runs. Install it with: python -m pip install pyserial"
+        print(message, file=sys.stderr)
+        raise ImportError(f"{message} ({exc})") from exc
     ser = serial.Serial()
     try:
         ser.dtr = False
@@ -1478,6 +1493,30 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return args
 
 
+def serial_interruption(
+    phase: str,
+    error: OSError | ValueError | ImportError | KeyboardInterrupt,
+    started: float,
+    spec: CommandSpec | None = None,
+    command: str | None = None,
+) -> dict[str, Any]:
+    if spec is None:
+        spec = CommandSpec(f"serial-{phase}", f"Serial {phase} failed.", group="runner")
+    raw = ""
+    if isinstance(error, SerialReadError):
+        raw, error = error.raw, error.error
+    if isinstance(error, KeyboardInterrupt):
+        result, wait = RESULT_SKIP, "aborted"
+        reason = str(error) or "operator aborted"
+    else:
+        result, wait = RESULT_FAIL, "exception"
+        reason = f"serial {phase} {type(error).__name__}: {error}"
+    if spec.destructive:
+        reason += " (persistent write outcome uncertain)"
+    return result_row(spec, command or spec.command, result, reason,
+                      time.monotonic() - started, raw, wait, {})
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv or sys.argv[1:])
     confirm_persistent_runtime(args)
@@ -1491,6 +1530,8 @@ def main(argv: list[str] | None = None) -> int:
     state: dict[str, Any] = {}
     admission = MaintenanceAdmission()
     initial_output = ""
+    ser = None
+    synchronized = False
 
     try:
         if args.dry_run:
@@ -1499,36 +1540,50 @@ def main(argv: list[str] | None = None) -> int:
                 results.append(row)
                 update_state(state, row)
         else:
-            ser = open_serial(args)
+            started = time.monotonic()
             try:
-                initial_output, _, sync_timed_out = synchronize_cli(
-                    ser,
-                    args.timeout,
-                    args.idle,
-                )
+                ser = open_serial(args)
+            except (OSError, ValueError, ImportError) as exc:
+                results.append(serial_interruption("open", exc, started))
+
+        if ser is not None:
+            started = time.monotonic()
+            try:
+                initial_output, _, sync_timed_out = synchronize_cli(ser, args.timeout, args.idle)
+            except OSError as exc:
+                if isinstance(exc, SerialReadError):
+                    initial_output, exc = exc.raw, exc.error
+                results.append(serial_interruption("sync", exc, started))
+            else:
+                synchronized = not sync_timed_out
                 if sync_timed_out:
-                    raise RuntimeError("serial CLI synchronization timed out")
-                if args.idle > 0:
-                    time.sleep(args.idle)
-                for spec in plan:
-                    if spec.operator_required or not spec.send:
-                        row = run_operator_step(spec)
+                    sync = CommandSpec("serial-sync", "Synchronize CLI.", group="runner")
+                    results.append(result_row(sync, sync.command, RESULT_FAIL,
+                                              "serial CLI synchronization timed out",
+                                              time.monotonic() - started, "", "timeout", {}))
+
+        if synchronized:
+            if args.idle > 0:
+                time.sleep(args.idle)
+            for spec in plan:
+                if spec.operator_required or not spec.send:
+                    row = run_operator_step(spec)
+                else:
+                    command, reason = admission.prepare(spec)
+                    if reason:
+                        row = result_row(spec, spec.command, RESULT_FAIL, reason, 0.0, "", "not-sent", {})
                     else:
-                        command, reason = admission.prepare(spec)
-                        if reason:
-                            row = result_row(spec, spec.command, RESULT_FAIL, reason, 0.0, "", "not-sent", {})
-                        else:
+                        started = time.monotonic()
+                        try:
                             row = run_serial_command(ser, spec, command or spec.command, args,
                                                      state | admission.expected_values())
-                    results.append(row)
-                    update_state(state, row)
-                    admission.observe(spec, row)
-                    if row.get("wait_reason") == "timeout":
-                        break
-            finally:
-                close = getattr(ser, "close", None)
-                if callable(close):
-                    close()
+                        except (OSError, KeyboardInterrupt) as exc:
+                            row = serial_interruption("command", exc, started, spec, command)
+                results.append(row)
+                update_state(state, row)
+                admission.observe(spec, row)
+                if row["wait_reason"] in ("timeout", "exception", "aborted"):
+                    break
     except KeyboardInterrupt as exc:
         results.append(
             result_row(
@@ -1542,6 +1597,14 @@ def main(argv: list[str] | None = None) -> int:
                 {},
             )
         )
+    finally:
+        close = getattr(ser, "close", None)
+        if callable(close):
+            started = time.monotonic()
+            try:
+                close()
+            except OSError as exc:
+                results.append(serial_interruption("close", exc, started))
 
     if args.include_persistent_writes:
         state["maintenance"] = asdict(admission)
