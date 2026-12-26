@@ -2,17 +2,19 @@
 
 ## Corrections and regression coverage
 
-The findings below describe the audited revision. These corrections were
-verified on the host. The [runner tests](../test/test_hil_runner_parser.py)
-exercise the serial tools with fake ports.
+All four findings have software fixes. The [runner tests](../test/test_hil_runner_parser.py)
+exercise the serial tools with fake ports. The [CLI tests](../test/test_cli_contract.py)
+exercise both examples' setter branches with the real driver and a fake E2
+transport. This coverage runs on the host.
 
 | ID | Correction | Regression |
 | --- | --- | --- |
 | 1 | Synchronization waits for the complete dirty-state section and its own prompt. | `test_cli_sync_requires_a_complete_dirty_frame`, `test_main_keeps_sync_reply_out_of_version` |
 | 2 | A missing prompt fails the soak. Only a framed control-byte NACK can enter the scheduled retry path. | `test_soak_missing_prompt_never_retries`, `test_soak_framed_nack_retry_outcomes` |
 | 3 | Serial failures retain the three HIL reports, including prior results, interrupted write evidence and any secondary close failure. | `test_main_reports_open_and_sync_failures`, `test_main_reports_command_and_close_failures`, `test_main_preserves_interrupted_dynamic_write` |
+| 4 | All seven ESP-IDF setters reject extra arguments before invoking a persistent write. | `test_numeric_setters_require_exactly_one_value_in_both_clis` |
 
-## Findings review · 2026-12-26
+## Findings review before the fixes · 2026-12-26
 
 **Keep all four findings. Prioritize 2 and 4.** Three concern the host tools
 and one concerns the ESP-IDF diagnostic CLI. None identifies a defect in the

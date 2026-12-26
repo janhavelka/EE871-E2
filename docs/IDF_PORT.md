@@ -26,9 +26,16 @@ The supplied framework adapters remain example code:
 | [examples/idf/basic_bringup/main/main.cpp](../examples/idf/basic_bringup/main/main.cpp) | Native `app_main` diagnostic CLI with fixed command buffers and `stdio`. |
 | [examples/common/E2Transport.h](../examples/common/E2Transport.h) | Arduino GPIO adapter used by the Arduino examples. |
 
-The IDF CLI maintains command parity with the Arduino CLI through the
-[IDF contract checker](../tools/check_idf_example_contract.py). Its implementation
-uses native IDF APIs and does not depend on Arduino compatibility wrappers.
+The [IDF contract checker](../tools/check_idf_example_contract.py) compares
+CLI help and checks command dispatch and maintenance guards. The
+[host CLI tests](../test/test_cli_contract.py) also exercise the numeric
+setters in both examples. The IDF implementation uses native IDF APIs.
+
+For `addr`, `interval`, `factor`, `filter`, `mode`, `offset` and `gain`, the bare
+command reads the setting. A write requires exactly one numeric argument and
+open maintenance admission. For example, `interval 200 300` produces a warning
+and leaves the stored interval unchanged. The driver still checks the range
+of a single value and whether the device supports the setting.
 
 ## Build and flash the diagnostic example
 

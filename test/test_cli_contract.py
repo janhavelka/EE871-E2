@@ -243,6 +243,145 @@ int main() {
                         arduino.persistent_cli_errors(mutated, command),
                     )
 
+    def test_numeric_setters_require_exactly_one_value_in_both_clis(self) -> None:
+        # Compile both dispatch paths with the real driver. Only logging and
+        # Arduino's string operations need stand-ins on the host.
+        compiler = shutil.which("g++")
+        self.assertIsNotNone(compiler, "Native CLI setter regression requires g++")
+        source = r'''
+#include "EE871/EE871.h"
+#include "support/FakeE2Transport.h"
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <optional>
+#include <string>
+
+struct String : std::string {
+  using std::string::string;
+  bool isEmpty() const { return empty(); }
+  bool startsWith(const char* prefix) const { return rfind(prefix, 0) == 0; }
+  String substring(size_t start) const { return c_str() + start; }
+  void trim() {
+    erase(0, find_first_not_of(" \t\r\n"));
+    erase(find_last_not_of(" \t\r\n") + 1);
+  }
+};
+
+struct Cli {
+  EE871::EE871 device;
+  bool warned = false;
+  std::optional<EE871::Err> status;
+  void printStatus(const EE871::Status& result) { status = result.code; }
+  void logWarn(const char*, ...) { warned = true; }
+  void LOGW(const char*, ...) { warned = true; }
+  void logInfo(const char*, ...) {}
+  void LOGI(const char*, ...) {}
+  struct { void printf(const char*, ...) {} } Serial;
+};
+'''
+        for name, path in (("Arduino", idf.ARDUINO_MAIN), ("Idf", idf.IDF_MAIN)):
+            text = path.read_text(encoding="utf-8")
+
+            def section(start: str, end: str) -> str:
+                return arduino.extract_section(text, start, end)
+
+            source += f"struct {name} : Cli {{\n"
+            source += section("bool persistentAddressMayHaveChanged", "void printPersistentOperationBytes")
+            source += section("bool allowMaintenanceWrite()", "bool ensureProbeOk()")
+            if name == "Arduino":
+                source += section("bool parseLongToken", "bool parseU16Token")
+                source += section("void processCommand", "if (trimmed == cli_shell::LINE_TOO_LONG_MARKER)")
+                source += section('if (trimmed == "addr")', 'else if (trimmed == "calpoints")')
+            else:
+                source += section("static constexpr size_t MAX_LINE_LENGTH", "static constexpr const char* LINE_TOO_LONG")
+                source += section("char* trimInPlace", "const char* errToStr")
+                source += section("void processCommand", "if (std::strcmp(trimmed, LINE_TOO_LONG_MARKER)")
+                source += section('if (std::strcmp(trimmed, "addr")', 'else if (std::strcmp(trimmed, "calpoints")')
+            source += "\n}\n};\n"
+        source += r'''
+template<class Shell>
+void exercise(const char* name) {
+  using Op = EE871::PersistentOperation;
+  using EE871::Err;
+  auto check = [name](const char* input, Op expected, unsigned writes,
+                      std::optional<Err> status = Err::OK, unsigned interval = 150) {
+    std::fprintf(stderr, "%s: %s\n", name, input);
+    EE871Test::FakeE2Transport fake;
+    Shell cli;
+    assert(cli.device.begin(fake.makeConfig()).ok());
+    const auto before = fake.controlCount(0x10);
+    const auto reads = fake.controlCount(0x51);
+    cli.processCommand(input);
+    const auto actual = fake.controlCount(0x10) - before;
+    if (actual != writes) {
+      std::fprintf(stderr, "Expected %u direct writes, got %u\n", writes, unsigned(actual));
+      std::exit(1);
+    }
+    const auto operation = cli.device.getLastPersistentOperation();
+    assert(operation.operation == expected);
+    assert(cli.warned == !status.has_value());
+    assert(cli.status == status);
+    if (expected == Op::NONE) {
+      // Bare commands read custom memory. Invalid arguments must not reach it.
+      assert((fake.controlCount(0x51) > reads) == status.has_value());
+    }
+    if (expected == Op::CO2_INTERVAL_FACTOR) assert(operation.requested[0] == uint8_t(-3));
+    if (expected == Op::CO2_OFFSET) {
+      assert(operation.requested[0] == uint8_t(-12) && operation.requested[1] == 0xFF);
+    }
+    assert(fake.memory(EE871::cmd::CUSTOM_INTERVAL_L) == interval);
+    assert(fake.memory(EE871::cmd::CUSTOM_INTERVAL_H) == 0);
+  };
+  for (const char* input : {"interval 200 300", "addr 3 extra", "factor -3 extra",
+                            "filter 5 extra", "mode 2 extra", "offset -12 extra",
+                            "gain 32000 extra", "interval 200bad", "interval 200\t300"}) {
+    check(input, Op::NONE, 0, std::nullopt);
+  }
+  for (const char* input : {"addr", "interval", "factor", "filter", "mode", "offset", "gain"}) {
+    check(input, Op::NONE, 0);
+  }
+  check("addr 3", Op::BUS_ADDRESS, 1);
+  check("interval 200", Op::MEASUREMENT_INTERVAL, 2, Err::OK, 200);
+  check("interval  0xC8 \t", Op::MEASUREMENT_INTERVAL, 2, Err::OK, 200);
+  check("factor -3", Op::CO2_INTERVAL_FACTOR, 1);
+  check("filter 5", Op::CO2_FILTER, 1);
+  check("mode 2", Op::OPERATING_MODE, 1);
+  check("offset -12", Op::CO2_OFFSET, 2);
+  check("gain 32000", Op::CO2_GAIN, 2);
+  check("interval 149", Op::MEASUREMENT_INTERVAL, 0, Err::OUT_OF_RANGE);
+
+  EE871Test::FakeE2Transport fake;
+  Shell cli;
+  assert(cli.device.begin(fake.makeConfig()).ok());
+  cli.processCommand("addr 3");
+  assert(cli.status == Err::OK);
+  const auto before = fake.controlCount(0x10);
+  cli.processCommand("interval 299");
+  assert(cli.status == Err::BUSY);
+  assert(fake.controlCount(0x10) == before);
+  assert(cli.device.getLastPersistentOperation().operation == Op::BUS_ADDRESS);
+}
+
+int main() {
+  exercise<Arduino>("Arduino");
+  exercise<Idf>("ESP-IDF");
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="ee871-setters-") as directory:
+            cpp = pathlib.Path(directory) / "setters.cpp"
+            executable = pathlib.Path(directory) / "setters.exe"
+            cpp.write_text(source, encoding="utf-8")
+            build = subprocess.run(
+                [compiler, "-std=c++17", "-I", str(ROOT / "include"), "-I", str(ROOT / "test"),
+                 str(cpp), str(ROOT / "src" / "EE871.cpp"), "-o", str(executable)],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(0, build.returncode, build.stdout + build.stderr)
+            run = subprocess.run([str(executable)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(0, run.returncode, run.stdout + run.stderr)
+
     def test_persistent_operation_cli_preserves_evidence_and_gates_without_io(self) -> None:
         # Compile the actual shipped helpers with a fake exposing only cache
         # accessors. A hidden read, write, recovery or resync cannot compile.

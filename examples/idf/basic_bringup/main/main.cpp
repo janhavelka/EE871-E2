@@ -2438,7 +2438,7 @@ void processCommand(const char* input) {
     splitTokens(trimmed, tok);
     // Reject only unparseable input; the driver owns the 0..7 range policy and
     // must still see an in-type out-of-range value to report OUT_OF_RANGE.
-    if (tok.argc < 2 || !parseIntToken(tok.argv[1], val) || val < 0L || val > 255L) {
+    if (tok.argc != 2 || !parseIntToken(tok.argv[1], val) || val < 0L || val > 255L) {
       logWarn("addr must be a number 0..255");
       return;
     }
@@ -2461,7 +2461,7 @@ void processCommand(const char* input) {
     long val = 0;
     Tokens tok;
     splitTokens(trimmed, tok);
-    if (tok.argc < 2 || !parseIntToken(tok.argv[1], val) || val < 0L || val > 65535L) {
+    if (tok.argc != 2 || !parseIntToken(tok.argv[1], val) || val < 0L || val > 65535L) {
       logWarn("interval must be a number 0..65535 deciseconds");
       return;
     }
@@ -2482,7 +2482,7 @@ void processCommand(const char* input) {
     long val = 0;
     Tokens tok;
     splitTokens(trimmed, tok);
-    if (tok.argc < 2 || !parseIntToken(tok.argv[1], val) || val < -128L || val > 127L) {
+    if (tok.argc != 2 || !parseIntToken(tok.argv[1], val) || val < -128L || val > 127L) {
       logWarn("factor must be -128..127");
       return;
     }
@@ -2502,7 +2502,7 @@ void processCommand(const char* input) {
     long val = 0;
     Tokens tok;
     splitTokens(trimmed, tok);
-    if (tok.argc < 2 || !parseIntToken(tok.argv[1], val) || val < 0L || val > 255L) {
+    if (tok.argc != 2 || !parseIntToken(tok.argv[1], val) || val < 0L || val > 255L) {
       logWarn("filter must be 0..255");
       return;
     }
@@ -2524,7 +2524,7 @@ void processCommand(const char* input) {
     long val = 0;
     Tokens tok;
     splitTokens(trimmed, tok);
-    if (tok.argc < 2 || !parseIntToken(tok.argv[1], val) || val < 0L || val > 255L) {
+    if (tok.argc != 2 || !parseIntToken(tok.argv[1], val) || val < 0L || val > 255L) {
       logWarn("mode must be a number 0..255");
       return;
     }
@@ -2544,7 +2544,7 @@ void processCommand(const char* input) {
     long val = 0;
     Tokens tok;
     splitTokens(trimmed, tok);
-    if (tok.argc < 2 || !parseIntToken(tok.argv[1], val) || val < -32768L || val > 32767L) {
+    if (tok.argc != 2 || !parseIntToken(tok.argv[1], val) || val < -32768L || val > 32767L) {
       logWarn("offset must be -32768..32767");
       return;
     }
@@ -2567,7 +2567,7 @@ void processCommand(const char* input) {
     long val = 0;
     Tokens tok;
     splitTokens(trimmed, tok);
-    if (tok.argc < 2 || !parseIntToken(tok.argv[1], val) || val < 0L || val > 65535L) {
+    if (tok.argc != 2 || !parseIntToken(tok.argv[1], val) || val < 0L || val > 65535L) {
       logWarn("gain must be 0..65535");
       return;
     }
