@@ -360,7 +360,12 @@ It stops sending commands and returns FAIL (exit 1). The reports retain
 completed results and the failing phase. If closing the port also fails,
 the original failure and the cleanup error are both recorded.
 
-An I/O error during a destructive send leaves its outcome uncertain.
+The transcript retains output received before a disconnect or Ctrl+C.
+An operator interrupt alone leaves the run INCOMPLETE. An earlier failure
+still takes precedence if the operator interrupts serial cleanup.
+
+An I/O error, timeout or interrupt during a destructive command leaves
+its outcome uncertain.
 Check the planned and resolved command, baseline, expected value and any
 readback before deciding how to proceed. The runner never repeats the
 write automatically.

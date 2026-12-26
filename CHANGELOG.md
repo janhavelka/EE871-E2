@@ -68,8 +68,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a fully framed control-byte NACK. A missing prompt or conflicting replies
   fail the soak even if a subsequent sample succeeds.
 - HIL serial failures now produce a failed run with the transcript and both
-  summaries. A close error preserves the original failure and completed
-  command results.
+  summaries. An operator interrupt retains captured output. A close error
+  or interrupt preserves the original failure and completed command results.
 - The ESP-IDF example rejects extra arguments to `addr`, `interval`, `factor`,
   `filter`, `mode`, `offset` and `gain` before calling a persistent setter.
 - Stop recompiling the Arduino framework on every PlatformIO build:

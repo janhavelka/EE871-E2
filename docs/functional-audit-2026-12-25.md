@@ -11,7 +11,7 @@ transport. This coverage runs on the host.
 | --- | --- | --- |
 | 1 | Synchronization waits for the complete dirty-state section and its own prompt. | `test_cli_sync_requires_a_complete_dirty_frame`, `test_main_keeps_sync_reply_out_of_version` |
 | 2 | Missing prompts and conflicting replies fail the soak. Only a framed control-byte NACK can enter the scheduled retry path. | `test_soak_missing_prompt_never_retries`, `test_soak_framed_nack_retry_outcomes`, `test_soak_conflicting_diagnostics_never_pass` |
-| 3 | Serial failures retain the three HIL reports, including prior results, interrupted write evidence and any secondary close failure. | `test_main_reports_open_and_sync_failures`, `test_main_reports_command_and_close_failures`, `test_main_preserves_interrupted_dynamic_write` |
+| 3 | Serial failures and operator interrupts retain the three HIL reports, including prior results, interrupted write evidence and any secondary close failure. | `test_main_reports_open_and_sync_failures`, `test_main_reports_command_and_close_failures`, `test_main_preserves_interrupted_dynamic_write`, `test_main_interrupted_close_keeps_primary_verdict` |
 | 4 | All seven ESP-IDF setters reject extra arguments before invoking a persistent write. | `test_numeric_setters_require_exactly_one_value_in_both_clis` |
 
 ## Findings review before the fixes · 2026-12-26

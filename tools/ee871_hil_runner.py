@@ -818,15 +818,6 @@ def sync_reply_complete(text: str) -> bool:
     return len(lines) == 5 and not capture_integrity_errors(CLI_SYNC_COMMAND, section)
 
 
-class SerialReadError(OSError):
-    """Keep the original I/O error and the response received before disconnect."""
-
-    def __init__(self, error: OSError, raw: str):
-        super().__init__(str(error))
-        self.error = error
-        self.raw = raw
-
-
 def read_until_ready(
     ser: object,
     timeout_s: float,
@@ -835,21 +826,19 @@ def read_until_ready(
     require_prompt: bool = False,
     *,
     synchronizing: bool = False,
+    capture: list[str] | None = None,
 ) -> tuple[str, str, bool]:
     deadline = time.monotonic() + timeout_s
     last_data_at = time.monotonic()
     data_seen = False
     completion_seen = command is None and not require_prompt
-    chunks: list[str] = []
+    # A caller-owned buffer keeps the transcript available on disconnect or Ctrl+C.
+    chunks = [] if capture is None else capture
+    chunks.clear()  # A reused buffer must never contribute to the current reply.
 
     while time.monotonic() < deadline:
-        try:
-            pending = int(getattr(ser, "in_waiting", 0) or 0)
-            data = ser.read(pending or 1)
-        except OSError as exc:
-            if chunks:
-                raise SerialReadError(exc, "".join(chunks)) from exc
-            raise
+        pending = int(getattr(ser, "in_waiting", 0) or 0)
+        data = ser.read(pending or 1)
         if data:
             chunks.append(decode(data))
             data_seen = True
@@ -885,6 +874,8 @@ def synchronize_cli(
     ser: object,
     timeout_s: float,
     idle_s: float = 0.0,
+    *,
+    capture: list[str] | None = None,
 ) -> tuple[str, str, bool]:
     """Establish command framing without touching the E2 transport.
 
@@ -901,6 +892,7 @@ def synchronize_cli(
         idle_s,
         require_prompt=True,
         synchronizing=True,
+        capture=capture,
     )
 
 
@@ -1128,6 +1120,8 @@ def result_row(
     wait_reason: str,
     parsed: dict[str, Any],
 ) -> dict[str, Any]:
+    if spec.destructive and wait_reason in ("exception", "aborted", "timeout"):
+        reason += " (persistent write outcome uncertain)"
     return {
         "command": command,
         "planned_command": spec.command,
@@ -1176,6 +1170,8 @@ def run_serial_command(
     command: str,
     args: argparse.Namespace,
     state: dict[str, Any],
+    *,
+    capture: list[str] | None = None,
 ) -> dict[str, Any]:
     timeout_s = spec.timeout_s if spec.timeout_s is not None else args.command_timeout
     start = time.monotonic()
@@ -1188,6 +1184,7 @@ def run_serial_command(
         args.idle,
         command,
         require_prompt=True,
+        capture=capture,
     )
     elapsed = time.monotonic() - start
     if wait_reason == "prompt" and args.idle > 0:
@@ -1499,20 +1496,16 @@ def serial_interruption(
     started: float,
     spec: CommandSpec | None = None,
     command: str | None = None,
+    raw: str = "",
 ) -> dict[str, Any]:
     if spec is None:
         spec = CommandSpec(f"serial-{phase}", f"Serial {phase} failed.", group="runner")
-    raw = ""
-    if isinstance(error, SerialReadError):
-        raw, error = error.raw, error.error
     if isinstance(error, KeyboardInterrupt):
         result, wait = RESULT_SKIP, "aborted"
         reason = str(error) or "operator aborted"
     else:
         result, wait = RESULT_FAIL, "exception"
         reason = f"serial {phase} {type(error).__name__}: {error}"
-    if spec.destructive:
-        reason += " (persistent write outcome uncertain)"
     return result_row(spec, command or spec.command, result, reason,
                       time.monotonic() - started, raw, wait, {})
 
@@ -1548,11 +1541,11 @@ def main(argv: list[str] | None = None) -> int:
 
         if ser is not None:
             started = time.monotonic()
+            capture: list[str] = []
             try:
-                initial_output, _, sync_timed_out = synchronize_cli(ser, args.timeout, args.idle)
-            except OSError as exc:
-                if isinstance(exc, SerialReadError):
-                    initial_output, exc = exc.raw, exc.error
+                initial_output, _, sync_timed_out = synchronize_cli(ser, args.timeout, args.idle, capture=capture)
+            except (OSError, KeyboardInterrupt) as exc:
+                initial_output = "".join(capture)
                 results.append(serial_interruption("sync", exc, started))
             else:
                 synchronized = not sync_timed_out
@@ -1574,11 +1567,12 @@ def main(argv: list[str] | None = None) -> int:
                         row = result_row(spec, spec.command, RESULT_FAIL, reason, 0.0, "", "not-sent", {})
                     else:
                         started = time.monotonic()
+                        capture = []
                         try:
                             row = run_serial_command(ser, spec, command or spec.command, args,
-                                                     state | admission.expected_values())
+                                                     state | admission.expected_values(), capture=capture)
                         except (OSError, KeyboardInterrupt) as exc:
-                            row = serial_interruption("command", exc, started, spec, command)
+                            row = serial_interruption("command", exc, started, spec, command, "".join(capture))
                 results.append(row)
                 update_state(state, row)
                 admission.observe(spec, row)
@@ -1603,7 +1597,7 @@ def main(argv: list[str] | None = None) -> int:
             started = time.monotonic()
             try:
                 close()
-            except OSError as exc:
+            except (OSError, KeyboardInterrupt) as exc:
                 results.append(serial_interruption("close", exc, started))
 
     if args.include_persistent_writes:

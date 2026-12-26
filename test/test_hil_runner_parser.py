@@ -132,9 +132,13 @@ class MaintenanceSerial:
 class DisconnectingSerial(MaintenanceSerial):
     """Disconnect on the next read after a partial response."""
 
+    def __init__(self, responses, error=None):
+        super().__init__(responses)
+        self.error = error or ConnectionError("read disconnected")
+
     def read(self, size):
         if not self.pending:
-            raise ConnectionError("read disconnected")
+            raise self.error
         return super().read(size)
 
 
@@ -182,18 +186,21 @@ class SoakSerial(MaintenanceSerial):
 
 
 class HilRunnerParserTest(unittest.TestCase):
-    def run_hil_failure(self, ser, *, opening=None, closing=None, maintenance=False, aborted=False):
+    def run_hil_failure(self, ser, *, opening=None, closing=None, maintenance=False, aborted=False, idle=0):
         with tempfile.TemporaryDirectory() as folder, contextlib.ExitStack() as stack:
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             stack.enter_context(mock.patch.object(runner, "git_value", return_value="fixture"))
             stack.enter_context(mock.patch.object(runner, "open_serial", return_value=ser, side_effect=opening))
             close = stack.enter_context(mock.patch.object(ser, "close", wraps=ser.close, side_effect=closing))
-            args = ["--port", "HOST_FAKE", "--output-dir", folder, "--idle", "0",
+            args = ["--port", "HOST_FAKE", "--output-dir", folder, "--idle", str(idle),
                     "--timeout", "0.01", "--command-timeout", "0.01"]
             if maintenance:
                 args.extend(["--include-persistent-writes", "--confirm-persistent-writes"])
                 stack.enter_context(mock.patch("builtins.input", return_value=runner.PERSISTENT_RUNTIME_CONFIRM_TEXT))
-            self.assertEqual(3 if aborted else 1, runner.main(args))
+            try:
+                self.assertEqual(3 if aborted else 1, runner.main(args))
+            except KeyboardInterrupt:
+                self.fail("operator interrupt escaped HIL finalization")
             self.assertEqual(0 if opening else 1, close.call_count)
             directory, = pathlib.Path(folder).iterdir()
             summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
@@ -271,25 +278,73 @@ class HilRunnerParserTest(unittest.TestCase):
                     self.assertIn("OSError: close failed", failures[-1]["reason"])
 
     def test_main_preserves_interrupted_dynamic_write(self):
-        for ser, aborted in (
-            (DisconnectingSerial({"interval 150": ["partial write reply\n"]}), False),
-            (MaintenanceSerial({"interval 150": [KeyboardInterrupt("key")]}), True),
+        partial = {"interval 150": ["partial write reply\n"]}
+        for ser, wait in (
+            (DisconnectingSerial(partial), "exception"),
+            (MaintenanceSerial({"interval 150": [KeyboardInterrupt("key")]}), "aborted"),
+            (DisconnectingSerial(partial, KeyboardInterrupt("key")), "aborted"),
+            (MaintenanceSerial(partial), "timeout"),
         ):
-            with self.subTest(aborted=aborted):
-                summary, transcript = self.run_hil_failure(ser, maintenance=True, aborted=aborted)
+            with self.subTest(wait=wait, port=type(ser).__name__):
+                summary, transcript = self.run_hil_failure(ser, maintenance=True, aborted=wait == "aborted")
                 self.assertEqual(1, ser.sent.count("interval 150"))
                 self.assertEqual(["operation", "interval 150"], ser.sent[-2:])
                 row = summary["commands"][-1]
                 self.assertEqual(("interval <current>", "interval 150", "maintenance", True),
                                  (row["planned_command"], row["command"], row["group"], row["destructive"]))
-                self.assertEqual("aborted" if aborted else "exception", row["wait_reason"])
+                self.assertEqual(wait, row["wait_reason"])
                 self.assertIn("uncertain", row["reason"])
                 evidence = summary["parsed_state"]["maintenance"]
                 self.assertEqual({"baseline": 150, "expected": 150}, evidence["targets"]["interval"])
                 self.assertIn(row["reason"], evidence["failure"])
-                if not aborted:
+                if isinstance(ser, DisconnectingSerial) or wait == "timeout":
                     self.assertIn("partial write reply", transcript)
+                    self.assertIn("partial write reply", row["failure_excerpt"])
+                if wait == "exception":
                     self.assertIn("ConnectionError: read disconnected", evidence["failure"])
+
+    def test_main_sync_abort_preserves_serial_evidence(self):
+        ser = DisconnectingSerial({"dirty": ["boot text\n"]}, KeyboardInterrupt())
+        summary, transcript = self.run_hil_failure(ser, aborted=True)
+        self.assertEqual(["dirty"], ser.sent)
+        self.assertTrue(summary["initial_serial_output_present"])
+        self.assertIn("=== initial serial output ===\nboot text\n", transcript)
+
+    def test_cli_sync_cannot_complete_a_previous_capture(self):
+        partial = MaintenanceSerial().response("dirty").removesuffix("> \n")
+        ser = MaintenanceSerial({"dirty": [partial, "> \n"]})
+        capture = []
+        for expected in (partial, "> \n"):
+            self.assertEqual((expected, "timeout", True), runner.synchronize_cli(ser, 0.01, capture=capture))
+            self.assertEqual(expected, "".join(capture))
+
+    def test_main_abort_during_settle_keeps_write_reply(self):
+        ser = MaintenanceSerial()
+
+        def interrupt_after_write(seconds):
+            if ser.sent[-1] == "interval 150":
+                raise KeyboardInterrupt()
+
+        with mock.patch.object(runner.time, "sleep", side_effect=interrupt_after_write):
+            summary, transcript = self.run_hil_failure(ser, maintenance=True, aborted=True, idle=0.1)
+        self.assertEqual(["operation", "interval 150"], ser.sent[-2:])
+        row = summary["commands"][-1]
+        self.assertEqual("aborted", row["wait_reason"])
+        self.assertIn("uncertain", row["reason"])
+        self.assertIn(ser.OK, row["failure_excerpt"])
+        self.assertIn(ser.OK, transcript.split(": interval 150 ===")[1])
+
+    def test_main_interrupted_close_keeps_primary_verdict(self):
+        for failed in (False, True):
+            with self.subTest(failed=failed):
+                ser = MaintenanceSerial({"help": [OSError("write failed")]} if failed else None)
+                summary, _ = self.run_hil_failure(ser, closing=KeyboardInterrupt(), aborted=not failed)
+                last = summary["commands"][-1]
+                self.assertEqual(("serial-close", "SKIP", "aborted"),
+                                 (last["command"], last["result"], last["wait_reason"]))
+                if failed:
+                    self.assertEqual(["dirty", "version", "help"], ser.sent)
+                    self.assertIn("write failed", summary["commands"][-2]["reason"])
 
     def run_maintenance(self, values=(), responses=None, niche_interval=False):
         ser = MaintenanceSerial(responses)
