@@ -1,6 +1,6 @@
 # EE871-E2 HIL and Soak Tools
 
-Last updated: 2026-10-30
+Last updated: 2026-12-26
 
 `tools/ee871_hil_runner.py` drives the example serial CLI and records
 repeatable hardware-in-the-loop evidence. Its default plan avoids persistent
@@ -76,12 +76,19 @@ persistent state.
 | `--board`, `--target-name`, `--operator` | Bench metadata. |
 | `--dry-run` | Writes the planned artifacts without opening serial; verdict is INCOMPLETE. |
 
-Each attachment opens the port with DTR/RTS deasserted and synchronizes using
-`\ndirty\n`, which terminates any partial command and requests a response
-without E2 traffic. The runner requires the `persistentConfigDirty` marker
-before accepting a prompt. Successful value reads must include their value
-line; a fully parsed error takes precedence over a missing success value.
-A framing timeout stops the remaining plan to prevent shifted responses.
+On attachment, the tools open the port with DTR/RTS deasserted and send
+`\ndirty\n` once. The leading newline ends any partial command. The `dirty`
+command reads cached state without E2 traffic. Synchronization requires a
+`=== Persistent Config Dirty State ===` section containing the dirty flag,
+error code and detail, error message and resync flag, followed by a
+newline-terminated prompt. An earlier error, startup prompt or driver health
+report cannot substitute for that response. The protocol cannot distinguish
+an identical complete response already queued on the port.
+
+Framing is independent of the flag values. The soak runner also checks for
+clean state and crash markers on attachment. During a command, a complete
+error can finish the response even when the success value is absent.
+A framing timeout stops the remaining HIL plan to prevent shifted responses.
 
 ## Manual Checked CO2 Diagnostics
 
@@ -185,13 +192,18 @@ global interval is >15 s and the previous measurement is >10 s old.
 The harness has a separate, narrowly scoped retry policy:
 
 - Only scheduled `co2fast` or `co2avg` commands are eligible.
-- The first result must be a complete parsed `NACK` with the `Control byte NACK`
-  diagnostic. A NACK alone does not identify its sensor-internal cause.
+- The failed attempt must end at a prompt (`wait_reason=prompt`) and contain
+  one complete `NACK` status with code 8 and one `Message: Control byte NACK`
+  line in the same response. An offline driver can retain code 8 with a
+  different message. A NACK alone does not identify its sensor-internal cause.
 - One extra command is allowed after `--scheduled-nack-retry-ms` (default
   1500 ms; zero disables it). Both attempts stay in the transcript.
 - A successful retry records `SCHEDULED_CONTROL_NACK_RECOVERED`; failure
   remains a hard failure. Preflight, status, health, dirty, maintenance,
   `stress_mix`, and serial framing failures are outside this exception.
+  A missing prompt leaves the timeout recorded as a failure. The runner
+  closes the port and skips the rest of that group. A later group can
+  reconnect, but the soak verdict remains FAIL.
 
 The driver also supports opt-in `Config::readNackRetries`: 0..3 additional
 MV3/MV4/status frame attempts after a control-byte NACK, clean STOP/idle checks,

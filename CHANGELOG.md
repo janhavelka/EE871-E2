@@ -63,6 +63,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Serial synchronization waits for a complete dirty-state response and its
+  prompt even when a previous error is queued. Scheduled soak retries require
+  a fully framed control-byte NACK. A missing prompt now fails the soak even
+  if a subsequent sample succeeds.
 - Stop recompiling the Arduino framework on every PlatformIO build:
   `generate_version.py` also runs as a `post:` script and adds the build time
   and commit to project sources only. Without the `post:` entry it warns and

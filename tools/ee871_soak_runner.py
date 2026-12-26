@@ -309,14 +309,21 @@ def is_scheduled_control_nack(spec: hil.CommandSpec, row: dict[str, Any]) -> boo
     """Recognize the narrow, empirically observed scheduled-sample NACK."""
     if spec.group != "soak-sample" or spec.command not in ("co2fast", "co2avg"):
         return False
+    if row.get("result") != hil.RESULT_FAIL or row.get("wait_reason") != "prompt":
+        return False
     status = (row.get("parsed") or {}).get("status") or {}
-    clean = hil.strip_ansi(str(row.get("raw", "")))
-    return (
-        row.get("result") == hil.RESULT_FAIL
-        and status.get("name") == "NACK"
-        and status.get("code") == 8
-        and "Control byte NACK" in clean
-    )
+    if status.get("name") != "NACK" or status.get("code") != 8 or type(status.get("detail")) is not int:
+        return False
+    # Last-match parsing alone could hide a second status or a latched error.
+    frames = hil.prompt_frames(row.get("raw", ""))
+    if len(frames) != 1 or hil.HEADER_RE.search(frames[0]):
+        return False
+    diagnostics = [line.strip() for line in frames[0].splitlines()
+                   if line.strip().lower().startswith(("status:", "message:", "co2 fast:", "co2 avg:"))]
+    return diagnostics == [
+        f"Status: NACK (code=8, detail={status['detail']})",
+        "Message: Control byte NACK",
+    ]
 
 
 def adjust_domain_result(row: dict[str, Any]) -> None:

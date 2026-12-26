@@ -27,6 +27,7 @@ DEFAULT_IDLE_S = 0.35
 DEFAULT_OUTPUT_DIR = Path("hil_logs")
 CLI_SYNC_COMMAND = "dirty"
 CLI_SYNC_BYTES = b"\ndirty\n"
+DIRTY_HEADER = "=== Persistent Config Dirty State ==="
 PERSISTENT_CONFIRM_TEXT = "I UNDERSTAND EE871 PERSISTENT WRITES"
 PERSISTENT_RUNTIME_CONFIRM_TEXT = "RUN EE871 PERSISTENT WRITES"
 
@@ -41,7 +42,8 @@ VERDICT_OPERATOR = "OPERATOR_REVIEW_REQUIRED"
 VERDICT_INCOMPLETE = "INCOMPLETE"
 
 ANSI_RE = re.compile(r"\x1B\[[0-?]*[ -/]*[@-~]")
-PROMPT_RE = re.compile(r"(?:^|\r?\n)>[ \t]*\r?\n\Z")
+PROMPT_LINE_RE = re.compile(r"(?m)^>[ \t]*\r?\n")
+PROMPT_RE = re.compile(PROMPT_LINE_RE.pattern + r"\Z")
 HEADER_RE = re.compile(r"^[ \t]*(=== [^\r\n]+ ===)[ \t]*\r?$", re.MULTILINE)
 BOOL_TRUE = {"yes", "true", "1", "on"}
 BOOL_FALSE = {"no", "false", "0", "off"}
@@ -444,7 +446,7 @@ def diagnostic_section(command: str, text: str) -> str:
     if command == "resync":
         return resync_records(clean)[1]
     header = {
-        "dirty": "=== Persistent Config Dirty State ===",
+        "dirty": DIRTY_HEADER,
         "drv": "=== Driver Health ===",
     }.get(command)
     return last_header_section(clean, header) if header else clean
@@ -795,12 +797,35 @@ def response_has_completion(command: str, text: str) -> bool:
     return "Status:" in clean or PROMPT_RE.search(clean) is not None
 
 
+def prompt_frames(text: str) -> list[str]:
+    """Return separate response bodies only when the capture ends at a prompt."""
+    parts = PROMPT_LINE_RE.split(strip_ansi(text))
+    return parts[:-1] if not parts[-1] else []
+
+
+def sync_reply_complete(text: str) -> bool:
+    """Only the final prompt's own dirty section can establish framing."""
+    frames = prompt_frames(text)
+    if not frames:
+        return False
+    headers = list(HEADER_RE.finditer(frames[-1]))
+    if not headers or headers[-1].group(1) != DIRTY_HEADER:
+        return False
+    section = frames[-1][headers[-1].start():]
+    # A status or message here could belong to another command's prompt.
+    if any(line.strip().lower().startswith(("status:", "message:")) for line in section.splitlines()):
+        return False
+    return not capture_integrity_errors(CLI_SYNC_COMMAND, section)
+
+
 def read_until_ready(
     ser: object,
     timeout_s: float,
     idle_s: float,
     command: str | None = None,
     require_prompt: bool = False,
+    *,
+    synchronizing: bool = False,
 ) -> tuple[str, str, bool]:
     deadline = time.monotonic() + timeout_s
     last_data_at = time.monotonic()
@@ -816,6 +841,10 @@ def read_until_ready(
             data_seen = True
             last_data_at = time.monotonic()
             joined = "".join(chunks)
+            if synchronizing:
+                if sync_reply_complete(joined):
+                    return joined, "prompt", False
+                continue
             if command is not None and response_has_completion(command, joined):
                 completion_seen = True
             if (
@@ -847,9 +876,8 @@ def synchronize_cli(
 
     The leading newline terminates any partial command left by a previous host
     session. ``dirty`` is non-empty, so the CLI must answer even though it
-    intentionally ignores blank lines. ``read_until_ready`` also requires the
-    dirty-state marker before accepting a prompt, which makes a queued startup
-    prompt harmless.
+    intentionally ignores blank lines. Require the complete named dirty-state
+    response and its prompt. The caller decides whether dirty state is allowed.
     """
     if ser.write(CLI_SYNC_BYTES) != len(CLI_SYNC_BYTES):
         raise OSError("short serial write during CLI synchronization")
@@ -857,8 +885,8 @@ def synchronize_cli(
         ser,
         timeout_s,
         idle_s,
-        command=CLI_SYNC_COMMAND,
         require_prompt=True,
+        synchronizing=True,
     )
 
 

@@ -129,6 +129,49 @@ class MaintenanceSerial:
         return body + "> \n"
 
 
+class SoakClock:
+    def __init__(self):
+        self.now = 0.0
+        self.sleeps = []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+class SoakSerial(MaintenanceSerial):
+    def __init__(self, clock, responses=None):
+        super().__init__(responses)
+        self.clock = clock
+        self.close_calls = 0
+
+    def read(self, size):
+        if not self.pending:
+            self.clock.sleep(0.05)
+        return super().read(size)
+
+    def close(self):
+        self.close_calls += 1
+        super().close()
+
+    def response(self, command):
+        if command == "id":
+            return self.OK + "Group=0x0367, Subgroup=0x09, Available=0x08\n> \n"
+        if command == "status":
+            return self.OK + "Status: 0x00\nhasCo2Error(): NO\n> \n"
+        if command == "stress_mix 8":
+            names = ("readStatus", "readCo2Fast", "readCo2Avg", "readGroup",
+                     "readSubgroup", "readAvail", "readFw", "readFeatures")
+            return ("=== stress_mix summary ===\nTotal: ok=8 fail=0 (100.00%)\n"
+                    "Duration: 800 ms\nRate: 10.00 ops/s\n"
+                    + "".join(f"{name} ok=1 fail=0\n" for name in names)
+                    + "Health delta: success +8, failures +0\n> \n")
+        return super().response(command)
+
+
 class HilRunnerParserTest(unittest.TestCase):
     def run_maintenance(self, values=(), responses=None, niche_interval=False):
         ser = MaintenanceSerial(responses)
@@ -1259,7 +1302,8 @@ After:
                 self.chunks = [
                     b"boot output\r\n> \r\n",
                     b"[W] Unknown command: partial\r\n> \r\n",
-                    b"persistentConfigDirty: no\r\nresyncNeeded: no\r\n> \r\n",
+                    MaintenanceSerial.NACK.encode(),
+                    MaintenanceSerial().response("dirty").encode(),
                 ]
 
             @property
@@ -1290,7 +1334,61 @@ After:
         self.assertEqual(b"\ndirty\n", bytes(ser.written))
         self.assertEqual(0, ser.flush_count)
         self.assertIn("Unknown command: partial", text)
+        self.assertIn(MaintenanceSerial.NACK, text)
         self.assertIn("persistentConfigDirty: no", text)
+        self.assertFalse(ser.chunks)
+
+    def test_cli_sync_requires_a_complete_dirty_frame(self) -> None:
+        dirty = MaintenanceSerial().response("dirty")
+        previous = MaintenanceSerial().response("drv") + MaintenanceSerial.NACK
+        for invalid in (
+            previous, MaintenanceSerial.CLEAN + "> \n",
+            dirty.replace("resyncNeeded: no\n", ""),
+            dirty.replace("resyncNeeded:", "> \nresyncNeeded:"),
+            dirty.replace("persistentConfigDirtyError message: <none>\n", ""),
+            dirty.removesuffix("> \n") + MaintenanceSerial.NACK,
+            dirty.removesuffix("> \n") + "Message: Control byte NACK\n> \n",
+            dirty.rstrip("\n"),
+        ):
+            with self.subTest(invalid=invalid):
+                ser = MaintenanceSerial({"dirty": [invalid]})
+                text, reason, timed_out = runner.synchronize_cli(ser, 0.01)
+                self.assertEqual((invalid, "timeout", True), (text, reason, timed_out))
+
+        # A dirty device still answers the handshake. Soak admission is separate.
+        reply = previous + dirty.replace(": no", ": yes")
+        ser = MaintenanceSerial({"dirty": [reply]})
+        self.assertEqual((reply, "prompt", False), runner.synchronize_cli(ser, 0.1))
+        with self.assertRaises(RuntimeError):
+            soak.check_initial_sync(reply, False)
+
+    def test_main_keeps_sync_reply_out_of_version(self) -> None:
+        class SplitSerial(MaintenanceSerial):
+            def __init__(self):
+                super().__init__()
+                self.queued = [self.NACK.encode(), self.response("drv").encode()]
+
+            def read(self, size):
+                if self.queued:
+                    return self.queued.pop(0)
+                if self.sent == ["dirty"] and len(self.pending) > 1:
+                    size = len(self.pending) - 1  # split the prompt's terminating newline
+                return super().read(size)
+
+        ser = SplitSerial()
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(runner, "open_serial", return_value=ser), \
+                mock.patch.object(runner, "git_value", return_value="fixture"):
+            code = runner.main(["--port", "HOST_FAKE", "--idle", "0", "--timeout", "0.1",
+                                "--command-timeout", "0.1", "--output-dir", folder])
+            transcript = next(pathlib.Path(folder).glob("*/serial_transcript.txt")).read_text(encoding="utf-8")
+        self.assertEqual(0, code)
+        initial, commands = transcript.split("=== command 1: version ===")
+        self.assertIn(ser.NACK, initial)
+        self.assertIn(ser.response("dirty"), initial)
+        version = commands.split("=== command 2: help ===")[0]
+        self.assertIn(ser.response("version"), version)
+        self.assertNotIn("persistentConfigDirty", version)
 
     def test_cli_sync_does_not_accept_a_queued_prompt_without_reply(self) -> None:
         class FakeSerial:
@@ -1491,6 +1589,7 @@ After:
         row = {
             "command": "co2fast",
             "result": runner.RESULT_FAIL,
+            "wait_reason": "prompt",
             "raw": (
                 "Status: NACK (code=8, detail=0)\r\n"
                 "Message: Control byte NACK\r\n> \r\n"
@@ -1510,6 +1609,109 @@ After:
         wrong_failure = dict(row)
         wrong_failure["raw"] = "Status: NACK (code=8, detail=0)\r\n> \r\n"
         self.assertFalse(soak.is_scheduled_control_nack(spec, wrong_failure))
+
+        for wait in ("timeout", "exception", None):
+            bad = dict(row, wait_reason=wait)
+            if wait is None:
+                del bad["wait_reason"]
+            self.assertFalse(soak.is_scheduled_control_nack(spec, bad))
+        self.assertFalse(soak.is_scheduled_control_nack(soak.sample_specs()[2], row))
+        valid = ("  Status: \x1b[31mNACK\x1b[0m (code=8, detail=0)\r\n"
+                 "  Message: Control byte NACK\r\n[TRACE] STOP\r\n> \r\n")
+        self.assertTrue(soak.is_scheduled_control_nack(spec, dict(row, raw=valid)))
+        nack = MaintenanceSerial.NACK
+        for raw in (
+            nack.replace("code=8", "code=9"),
+            nack.replace("detail=0)", "detail=0"),
+            nack.replace("Message:", "trace: Message:"),
+            nack.replace("Control byte NACK", "Driver offline; call recover()"),
+            nack.replace("Control byte NACK", "Control byte NACK truncated"),
+            nack.replace("Message:", "> \nMessage:"),
+            "Message: Control byte NACK\n" + nack,
+            "Message: Data byte NACK\n" + nack,
+            MaintenanceSerial.OK + nack,
+            MaintenanceSerial().response("drv").removesuffix("> \n") + nack,
+            nack + nack,
+        ):
+            with self.subTest(raw=raw):
+                bad = dict(row, raw=raw, parsed=runner.parse_response("co2fast", raw))
+                self.assertFalse(soak.is_scheduled_control_nack(spec, bad))
+
+    def run_sample_cycle(self, command, replies, *, disable_retry=False):
+        clock = SoakClock()
+        first = SoakSerial(clock, {command: replies})
+        reconnect = SoakSerial(clock)
+        with tempfile.TemporaryDirectory() as folder, contextlib.ExitStack() as stack:
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            stack.enter_context(mock.patch.object(runner, "time", clock))
+            stack.enter_context(mock.patch.object(soak, "time", clock))
+            stack.enter_context(mock.patch.object(runner, "git_value", return_value="fixture"))
+            stack.enter_context(mock.patch.object(runner, "open_serial", side_effect=[first, reconnect]))
+            args = ["--port", "HOST_FAKE", "--duration-hours", "0.01", "--stress-count", "8",
+                    "--idle", "0", "--run-dir", folder]
+            if disable_retry:
+                args.extend(["--scheduled-nack-retry-ms", "0"])
+            code = soak.main(args)
+            path = pathlib.Path(folder)
+            summary = json.loads((path / "summary.json").read_text(encoding="utf-8"))
+            transcript = (path / "serial_transcript.txt").read_text(encoding="utf-8")
+        self.assertEqual(1, summary["cycle_count"])
+        self.assertEqual(1, first.close_calls)
+        self.assertEqual(summary["serial_reconnects"], reconnect.close_calls)
+        self.assertTrue(all(row["result"] == runner.RESULT_PASS for row in summary["commands"]
+                            if row["group"] != "soak-sample"))
+        return code, summary, transcript, first.sent, clock.sleeps
+
+    def test_soak_missing_prompt_never_retries(self) -> None:
+        for command, skips in (("co2fast", 4), ("co2avg", 3)):
+            with self.subTest(command=command):
+                # The fake returns a valid sample if a retry is sent in error.
+                code, summary, transcript, sent, sleeps = self.run_sample_cycle(
+                    command, [MaintenanceSerial.NACK.removesuffix("> \n")],
+                )
+                self.assertEqual((1, "FAIL"), (code, summary["final_verdict"]))
+                self.assertEqual(1, sent.count(command))
+                self.assertEqual(command, sent[-1])
+                self.assertNotIn(1.5, sleeps)
+                self.assertEqual(1, summary["serial_reconnects"])
+                self.assertEqual(0, summary["observations"]["scheduled_control_nack_recoveries"])
+                row = next(r for r in summary["commands"] if r["command"] == command)
+                self.assertEqual(("FAIL", "timeout", "timeout"),
+                                 (row["result"], row["reason"], row["wait_reason"]))
+                self.assertEqual(skips, summary["counts"]["SKIP"])
+                self.assertIn("wait=timeout", transcript)
+                self.assertIn("Message: Control byte NACK", transcript)
+
+    def test_soak_framed_nack_retry_outcomes(self) -> None:
+        nack = MaintenanceSerial.NACK
+        for command in ("co2fast", "co2avg"):
+            for retry, disabled, verdict, reconnects in (
+                (MaintenanceSerial().response(command), False, "PASS", 0),
+                (None, True, "FAIL", 0),
+                (nack, False, "FAIL", 0),
+                ("", False, "FAIL", 1),
+                (OSError("retry write"), False, "FAIL", 1),
+            ):
+                with self.subTest(command=command, retry=retry):
+                    code, summary, transcript, sent, sleeps = self.run_sample_cycle(
+                        command, [nack, retry], disable_retry=disabled,
+                    )
+                    recovered = verdict == "PASS"
+                    self.assertEqual((0 if recovered else 1, verdict), (code, summary["final_verdict"]))
+                    self.assertEqual(1 if disabled else 2, sent.count(command))
+                    self.assertEqual(0 if disabled else 1, sleeps.count(1.5))
+                    self.assertEqual(reconnects, summary["serial_reconnects"])
+                    skips = 4 if command == "co2fast" else 3
+                    self.assertEqual(skips if reconnects else 0, summary["counts"]["SKIP"])
+                    self.assertEqual(int(recovered), summary["observations"]["scheduled_control_nack_recoveries"])
+                    attempts = [r for r in summary["commands"] if r["command"] == command]
+                    self.assertEqual(sent.count(command), len(attempts))
+                    self.assertEqual(len(attempts), transcript.count(f"command={command} ==="))
+                    self.assertEqual(soak.RESULT_SCHEDULED_CONTROL_NACK_RECOVERED if recovered else "FAIL",
+                                     attempts[0]["result"])
+                    if not disabled:
+                        self.assertEqual(attempts[0]["attempt_id"], attempts[1]["retry_of"])
+                        self.assertEqual(verdict, attempts[1]["result"])
 
     def test_soak_counts_scheduled_control_nack_recovery_separately(self) -> None:
         counts = soak.aggregate_counts(
