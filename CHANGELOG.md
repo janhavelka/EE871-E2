@@ -65,8 +65,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Serial synchronization waits for a complete dirty-state response and its
   prompt even when a previous error is queued. Scheduled soak retries require
-  a fully framed control-byte NACK. A missing prompt now fails the soak even
-  if a subsequent sample succeeds.
+  a fully framed control-byte NACK. A missing prompt or conflicting replies
+  fail the soak even if a subsequent sample succeeds.
 - HIL serial failures now produce a failed run with the transcript and both
   summaries. A close error preserves the original failure and completed
   command results.

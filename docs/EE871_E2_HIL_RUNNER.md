@@ -81,8 +81,9 @@ On attachment, the tools open the port with DTR/RTS deasserted and send
 command reads cached state without E2 traffic. Synchronization requires a
 `=== Persistent Config Dirty State ===` section containing the dirty flag,
 error code and detail, error message and resync flag, followed by a
-newline-terminated prompt. An earlier error, startup prompt or driver health
-report cannot substitute for that response. The protocol cannot distinguish
+newline-terminated prompt. Extra records between the section title and its
+prompt invalidate the response. An earlier error, startup prompt or driver
+health report cannot substitute for it. The protocol cannot distinguish
 an identical complete response already queued on the port.
 
 Framing is independent of the flag values. The soak runner also checks for
@@ -196,6 +197,9 @@ The harness has a separate, narrowly scoped retry policy:
   one complete `NACK` status with code 8 and one `Message: Control byte NACK`
   line in the same response. An offline driver can retain code 8 with a
   different message. A NACK alone does not identify its sensor-internal cause.
+- Both the first attempt and its retry must have a single, unambiguous
+  response. A later OK in the same capture cannot override an earlier NACK.
+  Ordinary bus trace lines are allowed.
 - One extra command is allowed after `--scheduled-nack-retry-ms` (default
   1500 ms; zero disables it). Both attempts stay in the transcript.
 - A successful retry records `SCHEDULED_CONTROL_NACK_RECOVERED`; failure

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -305,6 +306,23 @@ def skipped_row(spec: hil.CommandSpec, reason: str) -> dict[str, Any]:
     )
 
 
+def sample_reply_lines(row: dict[str, Any]) -> list[str]:
+    """Keep one complete reply, ignoring only blank lines and ordinary trace output."""
+    frames = hil.prompt_frames(row.get("raw", ""))
+    if len(frames) != 1:
+        return []
+    lines = []
+    for line in frames[0].split("\n"):
+        line = line.strip()
+        if line.startswith(("[BUS]", "[TRACE]")) and not re.search(
+            r"status|message|CO2|offline|control byte NACK", line, re.IGNORECASE
+        ):
+            continue
+        if line:
+            lines.append(line)
+    return lines
+
+
 def is_scheduled_control_nack(spec: hil.CommandSpec, row: dict[str, Any]) -> bool:
     """Recognize the narrow, empirically observed scheduled-sample NACK."""
     if spec.group != "soak-sample" or spec.command not in ("co2fast", "co2avg"):
@@ -315,12 +333,7 @@ def is_scheduled_control_nack(spec: hil.CommandSpec, row: dict[str, Any]) -> boo
     if status.get("name") != "NACK" or status.get("code") != 8 or type(status.get("detail")) is not int:
         return False
     # Last-match parsing alone could hide a second status or a latched error.
-    frames = hil.prompt_frames(row.get("raw", ""))
-    if len(frames) != 1 or hil.HEADER_RE.search(frames[0]):
-        return False
-    diagnostics = [line.strip() for line in frames[0].splitlines()
-                   if line.strip().lower().startswith(("status:", "message:", "co2 fast:", "co2 avg:"))]
-    return diagnostics == [
+    return sample_reply_lines(row) == [
         f"Status: NACK (code=8, detail={status['detail']})",
         "Message: Control byte NACK",
     ]
@@ -651,6 +664,18 @@ def main(argv: list[str] | None = None) -> int:
             ser = None
             return False
 
+    def run_command(spec: hil.CommandSpec) -> dict[str, Any]:
+        row = hil.run_serial_command(ser, spec, spec.command, command_args(args), state)
+        if (spec.group == "soak-sample" and spec.command in ("co2fast", "co2avg")
+                and row["result"] == hil.RESULT_PASS):
+            # HIL already verified the value line. An earlier error followed by
+            # an OK must not pass either the initial attempt or its retry.
+            ok = "Status: OK (code=0, detail=0)"
+            if sample_reply_lines(row)[:-1] not in ([ok], [ok, "Message: OK"]):
+                row["result"] = hil.RESULT_FAIL
+                row["reason"] = "ambiguous scheduled sample response"
+        return row
+
     def run_specs(specs: list[hil.CommandSpec], cycle: int) -> None:
         nonlocal ser
         group = specs[0].group if specs else "soak"
@@ -665,13 +690,7 @@ def main(argv: list[str] | None = None) -> int:
             attempt_id = f"cycle-{cycle}-spec-{index + 1}-{spec.command}"
             attempt_started_utc = utc_text()
             try:
-                row = hil.run_serial_command(
-                    ser,
-                    spec,
-                    spec.command,
-                    command_args(args),
-                    state,
-                )
+                row = run_command(spec)
                 row["attempt"] = 1
                 row["attempt_started_utc"] = attempt_started_utc
                 row["attempt_id"] = attempt_id
@@ -702,13 +721,7 @@ def main(argv: list[str] | None = None) -> int:
                 retry_started_utc = utc_text()
                 retry_exception = False
                 try:
-                    retry_row = hil.run_serial_command(
-                        ser,
-                        spec,
-                        spec.command,
-                        command_args(args),
-                        state,
-                    )
+                    retry_row = run_command(spec)
                 except Exception as exc:
                     retry_exception = True
                     retry_row = exception_row(

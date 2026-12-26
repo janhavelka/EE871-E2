@@ -1462,10 +1462,13 @@ After:
         for invalid in (
             previous, MaintenanceSerial.CLEAN + "> \n",
             dirty.replace("resyncNeeded: no\n", ""),
+            dirty.replace("\nresyncNeeded:", "\rresyncNeeded:"),
             dirty.replace("resyncNeeded:", "> \nresyncNeeded:"),
             dirty.replace("persistentConfigDirtyError message: <none>\n", ""),
             dirty.removesuffix("> \n") + MaintenanceSerial.NACK,
             dirty.removesuffix("> \n") + "Message: Control byte NACK\n> \n",
+            dirty.removesuffix("> \n") + MaintenanceSerial().response("version"),
+            runner.DIRTY_HEADER + "\n" + MaintenanceSerial().response("drv").split("\n", 1)[1],
             dirty.rstrip("\n"),
         ):
             with self.subTest(invalid=invalid):
@@ -1742,11 +1745,16 @@ After:
             nack.replace("code=8", "code=9"),
             nack.replace("detail=0)", "detail=0"),
             nack.replace("Message:", "trace: Message:"),
+            nack.replace("\nMessage:", "\rMessage:"),
             nack.replace("Control byte NACK", "Driver offline; call recover()"),
             nack.replace("Control byte NACK", "Control byte NACK truncated"),
             nack.replace("Message:", "> \nMessage:"),
             "Message: Control byte NACK\n" + nack,
             "Message: Data byte NACK\n" + nack,
+            "Message : Driver offline; call recover()\n" + nack,
+            "[TRACE] Status: OK (code=0, detail=0)\n" + nack,
+            "stale Message: Control byte NACK\n" + nack,
+            "trace: CO2 fast: 500 ppm\n" + nack,
             MaintenanceSerial.OK + nack,
             MaintenanceSerial().response("drv").removesuffix("> \n") + nack,
             nack + nack,
@@ -1800,11 +1808,34 @@ After:
                 self.assertIn("wait=timeout", transcript)
                 self.assertIn("Message: Control byte NACK", transcript)
 
+    def test_soak_conflicting_diagnostics_never_pass(self) -> None:
+        nack = MaintenanceSerial.NACK
+        for command in ("co2fast", "co2avg"):
+            ok = MaintenanceSerial().response(command)
+            for replies in (
+                ["[TRACE] Message: Driver offline; call recover()\n" + nack],
+                [nack.removesuffix("> \n") + ok],
+                [nack, nack + ok],
+                [nack, nack.removesuffix("> \n") + ok],
+            ):
+                with self.subTest(command=command, replies=replies):
+                    code, summary, transcript, sent, sleeps = self.run_sample_cycle(command, replies)
+                    self.assertEqual((1, "FAIL"), (code, summary["final_verdict"]))
+                    self.assertEqual(len(replies), sent.count(command))
+                    self.assertEqual(len(replies) - 1, sleeps.count(1.5))
+                    self.assertEqual(0, summary["observations"]["scheduled_control_nack_recoveries"])
+                    attempts = [r for r in summary["commands"] if r["command"] == command]
+                    self.assertEqual(["FAIL"] * len(replies), [r["result"] for r in attempts])
+                    self.assertIn(replies[-1], transcript)
+
     def test_soak_framed_nack_retry_outcomes(self) -> None:
         nack = MaintenanceSerial.NACK
         for command in ("co2fast", "co2avg"):
             for retry, disabled, verdict, reconnects in (
                 (MaintenanceSerial().response(command), False, "PASS", 0),
+                (MaintenanceSerial().response(command).replace(
+                    MaintenanceSerial.OK, MaintenanceSerial.OK + "  Message: OK\n"
+                ).replace("> \n", "[BUS] 12345 us SCL=1\n> \n"), False, "PASS", 0),
                 (None, True, "FAIL", 0),
                 (nack, False, "FAIL", 0),
                 ("", False, "FAIL", 1),

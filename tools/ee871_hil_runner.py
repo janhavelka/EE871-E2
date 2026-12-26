@@ -812,10 +812,10 @@ def sync_reply_complete(text: str) -> bool:
     if not headers or headers[-1].group(1) != DIRTY_HEADER:
         return False
     section = frames[-1][headers[-1].start():]
-    # A status or message here could belong to another command's prompt.
-    if any(line.strip().lower().startswith(("status:", "message:")) for line in section.splitlines()):
-        return False
-    return not capture_integrity_errors(CLI_SYNC_COMMAND, section)
+    # Both CLIs emit only the title and four fields. Extra output could
+    # belong to a different command whose prompt survived a lost delimiter.
+    lines = [line for line in section.split("\n") if line.strip()]
+    return len(lines) == 5 and not capture_integrity_errors(CLI_SYNC_COMMAND, section)
 
 
 class SerialReadError(OSError):
