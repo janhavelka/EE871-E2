@@ -63,6 +63,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `calpoints <lower> <upper>`, `date co2`, `date global`, `partname hex`, `probe <0..7>`,
   `listen`, `result`, `cancel` and `color`. `trace` shows the last 32 frames from
   memory, so looking at them does not disturb the bus.
+- `tools/run_ee871_hil.py` tests a probe on a board, Arduino or ESP-IDF. It sends every
+  command of the console, compares all settings after each change, puts them back and
+  ends with one verdict and exit code. Nothing is stored without `--allow-stored`. The
+  [hardware test guide](docs/EE871_E2_HIL_RUNNER.md) says what to wire and how to start.
+  `tools/test_ee871_plan.py` runs the same plan in CI against the console with a
+  model of the probe, also with faults that it must find.
 - The examples take the address of the probe from the build define `EE871_E2_ADDRESS`.
 - CI builds the ESP-IDF example with 6.1 too.
 
@@ -124,8 +130,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Updated the [protocol guide](docs/EE871_E2_Protocol_and_Register_Map.md)
   with separate probe and pull-up supplies, per-frame ACK and PEC checks,
   and paired interval writes. The README uses the example wiring.
-- Documented the empty CLI input requirement for live serial tools and
-  the fixture assumptions behind HIL and soak verdicts.
 - Unified author, copyright and contact metadata: THYMOS Solution s.r.o., Jan Havelka, info@thymos.cz.
 
 ### Fixed
@@ -158,39 +162,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The serial monitor of the ESP32-S2 showed nothing, because it kept DTR low.
   - `verbose 1` could stop all other commands. The mixed stress run gave all its
     calls the same time.
-- Serial synchronization waits for a complete dirty-state response and its
-  prompt even when a previous error is queued. Scheduled soak retries require
-  a fully framed control-byte NACK. A missing prompt or conflicting replies
-  fail the soak even if a subsequent sample succeeds.
-- HIL serial failures now produce a failed run with the transcript and both
-  summaries. An operator interrupt retains captured output. A close error
-  or interrupt preserves the original failure and completed command results.
 - PlatformIO now applies build timestamps and commit metadata only to
   project sources in the `post:` phase, avoiding repeated framework builds.
   A failed Git status check reports `unknown`.
-- HIL persistent admission now requires a complete successful current target
-  baseline and fresh clean diagnostics for interval/offset/gain writes,
-  including explicit values. Failed or incomplete maintenance responses latch
-  the campaign failure; later clean responses cannot reopen admission. Section
-  boundaries, duplicate headers, resync ordering and clean/error disagreement
-  are validated before a send. No automatic restoration is performed.
 - Clarified that persistent-operation `attemptedMask` includes a write procedure
   whose START fails before any frame is sent; possible effects remain separate.
-- HIL capture rejects missing, truncated or duplicate health records, incomplete
-  stress totals and partial measurement/status values even after a CLI prompt.
-  Incomplete summaries cannot reuse earlier results; soak synchronization
-  rejects crashes and incomplete/dirty responses. Error names containing digits,
-  including `E2_ERROR`, retain their code/detail.
-- Soak evidence reports when its scheduled host retry policy is disabled.
-- Host serial commands reject short writes and use bounded response completion
-  without a separate serial drain. The Arduino CLI prompt no longer flushes
-  USB output, which could discard pending text during transient disconnects.
 
 ### Removed
 
 - Archived completed prompts, audits, duplicate chapter notes, PDF transcriptions
   and the wireless-system guide in Git history. The [documentation index](docs/README.md)
   links the maintained guides, five wired-E2 sources and validation record.
+- `tools/ee871_hil_runner.py`, `tools/ee871_soak_runner.py` and
+  `tools/ee871_serial_discriminator.py`. `tools/run_ee871_hil.py` does their work, with
+  `--soak-seconds` for a soak. The checksum of each line replaces the discriminator.
+  The steps with an operator are gone: unplugged probe, held wire, switched supply.
 - The helper headers of the old console in `examples/common/` and the separate pin
   adapter in `examples/idf/common/`. `E2Gpio.h` and `E2Bus.h` serve both frameworks.
 

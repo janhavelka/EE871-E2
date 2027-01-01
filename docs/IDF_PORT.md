@@ -147,6 +147,7 @@ python tools/check_driver_tables.py
 python tools/check_cli_contract.py
 python tools/check_idf_example_contract.py
 python tools/testkit/check_copy.py
+python tools/test_ee871_plan.py
 ```
 
 On Windows, use the repository's VS Code-managed PlatformIO wrapper for host

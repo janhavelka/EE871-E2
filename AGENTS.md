@@ -84,9 +84,10 @@ examples/
                           the two wires (E2Bus, E2Gpio), BoardConfig.h
     testkit/            - Copy of the shared console from DriverBench. Never edit it here
   idf/                  - Native ESP-IDF example project with the same console
-test/                   - Driver test, console test, model of the probe
-tools/                  - HIL runner, soak runner, contract-check and table-check scripts,
-                          testkit/ (copy of the shared runner)
+test/                   - Driver test, console test, model of the probe,
+                          program for the test of the hardware plan (hil/)
+tools/                  - Hardware test plan and its PC test, contract-check and
+                          table-check scripts, testkit/ (copy of the shared runner)
 scripts/                - Version generator, portable PlatformIO wrapper
 docs/                   - Maintained docs, protocol reference, vendor PDFs/extracts
 platformio.ini

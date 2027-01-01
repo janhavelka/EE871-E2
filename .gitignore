@@ -41,7 +41,7 @@ wifi_credentials.h
 compile_commands.json
 docs/doxygen/
 
-# HIL / soak run artifacts (default --output-dir of tools/ee871_*_runner.py)
+# Results of tools/run_ee871_hil.py
 hil_logs/
 hil_results/
 .tmp_hil_audit/

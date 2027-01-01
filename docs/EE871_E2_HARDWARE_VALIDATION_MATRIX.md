@@ -1,13 +1,15 @@
 # EE871-E2 Hardware Validation Matrix
 
-Updated 2026-12-26 with software evidence. The hardware results are unchanged.
+Updated 2027-01-01 with software evidence. The hardware results are unchanged.
+Driver, console and test plan have changed since the newest one, and nothing has run
+on a board since.
 
 This is the maintained hardware evidence ledger and repeatable scenario plan.
 Results apply to the recorded firmware, fixture, configuration and exposure.
 A historical PASS does not qualify later code changes. Build and native-test
 results are separate from hardware results; see the [CI workflow](https://github.com/janhavelka/EE871-E2/blob/main/.github/workflows/ci.yml)
-for software validation gates and the [HIL runner guide](EE871_E2_HIL_RUNNER.md)
-for capture commands.
+for software validation gates and the [hardware test guide](EE871_E2_HIL_RUNNER.md)
+for a new run on a board.
 
 ## Software Validation
 
@@ -26,22 +28,21 @@ The December Arduino builds covered `ex_bringup_s2`, `ex_bringup_s3` and
 ran in CI only. See [Contributing](../CONTRIBUTING.md#validation) for the
 commands. Check CI again on the exact release candidate.
 
-Representative coverage in the [native suite](https://github.com/janhavelka/EE871-E2/blob/main/test/test_basic.cpp),
-[host runner suite](https://github.com/janhavelka/EE871-E2/blob/main/test/test_hil_runner_parser.py) and
-[CLI tests](https://github.com/janhavelka/EE871-E2/blob/main/test/test_cli_contract.py) includes the following cases.
+Representative coverage in the [driver test](https://github.com/janhavelka/EE871-E2/blob/main/test/test_driver/test_basic.cpp),
+the [console test](https://github.com/janhavelka/EE871-E2/blob/main/test/test_console/test_console.cpp) and the
+[test of the hardware plan](https://github.com/janhavelka/EE871-E2/blob/main/tools/test_ee871_plan.py):
 
 | Contract | Regression evidence |
 | --- | --- |
-| Failed preflight cannot send a persistent command | `test_main_failed_interval_baseline_blocks_explicit_serial_write` |
 | Checked samples preserve raw evidence and reject sensor errors | `test_checked_samples_reject_sensor_error_while_raw_reads_still_succeed` |
 | Cooperative waits preserve requested totals and ordering | `test_maintenance_wait_callbacks_cover_slice_boundaries_and_order` |
 | Resync proves coherence, not the requested write outcome | `test_interval_partial_write_resync_proves_coherence_not_requested_value` |
 | Timing bounds cover every pending target | `test_requested_delay_resync_bound_covers_no_targets_and_all_256_targets` |
 | Recovery is atomic and a failed one sets OFFLINE | `test_failed_recovery_is_atomic_and_sets_offline` |
-| Synchronization consumes a complete dirty reply before the first command | `test_cli_sync_requires_a_complete_dirty_frame`, `test_main_keeps_sync_reply_out_of_version` |
-| Soak retries require an unambiguous, fully framed NACK | `test_soak_missing_prompt_never_retries`, `test_soak_framed_nack_retry_outcomes`, `test_soak_conflicting_diagnostics_never_pass` |
-| HIL preserves failure reports, partial output and the primary verdict | `test_main_reports_open_and_sync_failures`, `test_main_reports_command_and_close_failures`, `test_main_preserves_interrupted_dynamic_write`, `test_main_interrupted_close_keeps_primary_verdict` |
-| Numeric setters reject extra values before writing | `test_numeric_setters_require_exactly_one_value_in_both_clis` |
+| A command stores nothing without `confirm` or with a wrong word | `test_nothing_is_sent_without_confirm`, `test_wrong_words_send_nothing` |
+| No wrong bit on the wires makes a wrong answer of the console | `test_one_wrong_bit_never_makes_a_wrong_answer` |
+| The hardware plan finds a setting that was not written, a restart of the probe and too many refused reads | `interval writes nothing`, `the probe starts again in the soak`, `two of 100 reads are refused` |
+| A run that is stopped puts the settings and the address back | `Ctrl+C at a new address`, `port lost after a date`, `runner killed after a raw byte` |
 
 ## September 11 Targeted HIL at 32dfb06
 
@@ -240,6 +241,25 @@ in the earlier cleanup remain recoverable from
 
 ## Repeatable Scenario Matrix
 
+The scenarios name the commands of the console that they ran with. Today they are:
+
+| Then | Now |
+| --- | --- |
+| `drv`, `dirty`, `cfg` | `status`, `health`, `settings`, `caps` |
+| `status` (byte of the probe) | `flags` |
+| `read`, `co2avg`, `co2fast` | `read`, `read fast` with the status, `unchecked` without it |
+| `id` | `info` |
+| `buscheck`, `libreset` | `levels`, `busreset` |
+| `stress_mix N` | `stress mix N` |
+| `timing` | `speeds` |
+| `verbose`, `trace stats` | `trace` |
+| `addr N` (writes) | `setaddr N confirm`. `addr N` only selects the address for the next `init` |
+| `interval N` in deciseconds | `interval S confirm` in seconds |
+
+The [hardware test plan](EE871_E2_HIL_RUNNER.md) covers F-01, F-03 to F-07, F-10 to
+F-13, F-19, F-20, P-01, P-03 to P-06 and R-07 in one run. The others need a switched supply, a
+hand or an instrument.
+
 Historical PASS entries below refer to H-311/H-39/H-54/H-17 above, not an
 automatic PASS for the current candidate. Unless a recorded result is supplied,
 a new firmware/fixture run is `NOT RUN`. Use `PASS`, `FAIL`, `BLOCKED` or
@@ -271,9 +291,8 @@ Record original values and use a bench sensor approved for persistent changes.
 Restore and verify every changed value. Check `dirty` immediately after a
 failed write; clear it only through successful `resyncPersistentConfig()`.
 Recovery restores communication but retains persistent uncertainty.
-Restoration and reconciliation are operator-owned; the runner does not restore
-automatically. Inspect `operation` as well as `dirty`: coherent resync alone
-does not verify the requested outcome or bypass CLI maintenance admission.
+The hardware test plan puts each setting back and compares it. Inspect `operation` as
+well as `dirty`: coherent resync alone does not verify the requested outcome.
 
 | ID | Scenario and sequence | Retained result |
 | --- | --- | --- |
@@ -307,27 +326,23 @@ retry settings, deadlines and recovery cadence.
 
 ## Safe Bring-Up Recipe And Recording
 
-Use the [runner guide](EE871_E2_HIL_RUNNER.md) for automatic plans and explicit
-persistent-write/fault-test options. A compact non-persistent CLI sequence is:
+A short look by hand that stores nothing:
 
 ```text
-version
-drv
-dirty
-buscheck
-probe
-co2fast
-co2avg
-status
-selftest
-stress_mix 50
-drv
-dirty
+> version
+> status
+> levels
+> probe
+> config
+> read
+> read fast
+> selftest
+> stress mix 50
+> health
 ```
 
-`version`, `drv` and `dirty` use local data. `buscheck` and `probe` access the
-bus without updating health. The measurement reads and stress tests use
-tracked transfers. `status`, `selftest` and `stress_mix` read status, which can
+`version`, `status`, `levels` and `health` send nothing. `probe` uses a second driver,
+so the counters in `health` stay. `read` and `selftest` read the status byte, which can
 trigger a measurement when the interval exceeds 15 s and the previous value
 is older than 10 s. During recovery, `recover` may issue bounded reset clocks.
 `resync` clears dirty state only after verifying current configuration coherence.
@@ -337,8 +352,8 @@ The library defaults to one frame attempt. An application can explicitly set
 `readNackRetries` to 1..3 for MV3/MV4/status control-byte NACKs only, after
 successful STOP and idle checks, with a fixed 1 ms HAL pause and optional
 `allowReadRetry` veto. Identity/custom reads, writes, PEC failures and timeouts
-are not retried. Record the actual retry configuration; the soak harness's
-optional 1.5 s application retry is a separate policy.
+are not retried. Record the actual retry configuration. The soak of the hardware
+test plan asks again itself, at most in 1 % of its cycles.
 
 For each new record, include date/time and operator, exact commit and dirty
 state, firmware timestamp/hash, build platform, board/target, sensor identity,

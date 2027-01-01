@@ -1,0 +1,12 @@
+{
+ "format": "hil-bench", "format_version": 1,
+ "board": "a1b2c3", "label": "s3-example", "target": "esp32s3",
+ "baud": 115200, "dtr": false,
+ "part": "EE871 probe, E2 interface", "part_proof": "register",
+ "probe": {"start_addr": "0", "group": "0x0367", "subgroup": "0x09", "functions": "0x93", "modes": "0x00", "special": "0x00", "adjust": "0x08", "points": "0x08", "global_date": "0x01", "co2_date": "0x08"},
+ "supply_mv": 5000, "wiring": "DATA 6, CLOCK 7, level shifter, pull-ups 4k7 to 5 V", "other_devices": [],
+ "allowed_classes": ["setting", "bus", "stored", "address"],
+ "off": [],
+ "ranges": {"co2_ppm": [300, 5000], "fast_ppm": [300, 5000], "average_ppm": [300, 5000]},
+ "operator": "initials"
+}

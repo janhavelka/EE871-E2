@@ -890,12 +890,27 @@ pio run -e ex_bringup_s2
 pio run -e compat_tunnelmonitor_s3
 ```
 
+### Test on a board
+
+`tools/run_ee871_hil.py` sends every command of the console to a board, checks
+the answers and puts each setting back. Without an `--allow` option it only
+reads. The bench file says what is wired and what the probe can do.
+
+```bash
+python tools/run_ee871_hil.py --bench docs/hil/bench.example.json --dry-run --full
+python tools/run_ee871_hil.py --bench my_bench.json --port COM7 --framework arduino
+```
+
+The [hardware test guide](docs/EE871_E2_HIL_RUNNER.md) has the wiring, the
+options and the verdicts. `python tools/test_ee871_plan.py` runs the same plan on a
+PC against a model of the probe, good and with faults.
+
 ## Documentation
 
 - [Documentation index](docs/README.md) - maintained guides and vendor references.
 - [Changelog](CHANGELOG.md) - release history and migration notes.
 - [Validation matrix](docs/EE871_E2_HARDWARE_VALIDATION_MATRIX.md) - current and historical evidence, with coverage limits.
-- [HIL runner guide](docs/EE871_E2_HIL_RUNNER.md) - commands, framing, and verdict rules.
+- [Hardware test guide](docs/EE871_E2_HIL_RUNNER.md) - test of a probe on a board.
 - [ESP-IDF guide](docs/IDF_PORT.md) - native integration and build instructions.
 - [Protocol and register map](docs/EE871_E2_Protocol_and_Register_Map.md) - E2 timing, transactions, and EE871 registers.
 

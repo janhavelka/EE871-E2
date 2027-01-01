@@ -11,7 +11,7 @@ results live in one validation matrix, with exact firmware versions and limits.
 | [Changelog](../CHANGELOG.md) | Release history and migration notes. |
 | [Protocol and register map](EE871_E2_Protocol_and_Register_Map.md) | E2 electrical/timing requirements, transactions, and EE871 registers. |
 | [ESP-IDF guide](IDF_PORT.md) | Native component integration, GPIO adapter, example setup, and build commands. |
-| [HIL runner guide](EE871_E2_HIL_RUNNER.md) | Reproducible serial checks, soak/discriminator tools, and verdict rules. |
+| [Hardware test guide](EE871_E2_HIL_RUNNER.md) | Test of a probe on a board: wiring, bench file, options, verdicts. |
 | [Validation matrix](EE871_E2_HARDWARE_VALIDATION_MATRIX.md) | Software checks, retained hardware evidence, and untested scenarios. |
 | [Contributing](../CONTRIBUTING.md) | Development and validation workflow. |
 

@@ -58,6 +58,15 @@ jobs:
       - name: Check that the shared parts are not changed
         run: python tools/testkit/check_copy.py
 
+      - name: Check the hardware test plan and its stored results
+        run: |
+          python tools/run_ee871_hil.py --bench docs/hil/bench.example.json --dry-run --full
+          python tools/run_ee871_hil.py --bench docs/hil/bench.example.json --dry-run --full --soak-seconds 604800
+          python tools/testkit/check_results.py
+
+      - name: Run the hardware test plan against the model of the probe
+        run: python tools/test_ee871_plan.py
+
       - name: Run Python tool tests
         run: python -m unittest discover -s test -p "test_*.py"
 

@@ -290,8 +290,7 @@ From CO2 E2 addendum:
 
 `begin()`, `probe()` and `recover()` require bit 3 and reject reserved
 bits 4..7 with `NOT_SUPPORTED` (E2 v4.1 pp. 7–8). Bits 0..2 are allowed.
-`readAvailableMeasurements()` returns the raw byte. The niche HIL and
-soak plans expect the specific fixture value `0x08`.
+`readAvailableMeasurements()` returns the raw byte.
 
 ### 6.3 Status byte (control byte 0x71)
 Status byte bit meanings match "Available physical measurements".
