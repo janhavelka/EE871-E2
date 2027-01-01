@@ -26,14 +26,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Added `writeCo2CalPoints()` to store two unsigned ppm values. This
+  maintenance operation does not calibrate the probe.
+- Added `readAdjustmentSupport()`, `AdjustmentSupport`, `AdjustmentDate`
+  and guarded global and CO2 date reads and writes. New operation selectors
+  cover the point writer and both date procedures.
 - `invalidateDeviceState()` and `capabilitiesKnown()`: forget what the probe
   supports, for example after a change of the probe or its supply. Until
   `recover()` succeeds, typed calls that need a feature flag return
   `STATE_UNKNOWN`. CO2 values, status and raw access go on.
 - `lastCleanupError()` keeps the error of the STOP after a failed transfer. The
   call itself still returns the first error.
-- The header has a table of all storing calls, and the protocol guide the time
-  per call.
+- The README has a table of all chip functions with their calls, the header a
+  table of all storing calls, and the protocol guide the time per call.
+  `tools/check_driver_tables.py` compares the tables with the code.
 - Explicit `readCo2FastSample()` / `readCo2AverageSample()` APIs and fixed-size
   `Co2ReadResult`: value first, then status and supported error detail when
   needed, with per-step validity and precise failures. Appended

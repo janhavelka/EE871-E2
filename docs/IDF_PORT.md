@@ -168,6 +168,7 @@ Run the framework and CLI checks from the repository root:
 
 ```sh
 python tools/check_core_timing_guard.py
+python tools/check_driver_tables.py
 python tools/check_cli_contract.py
 python tools/check_idf_example_contract.py
 ```

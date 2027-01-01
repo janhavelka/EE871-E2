@@ -178,11 +178,14 @@ calls need twice the frames. The upper limits are in the
 | `customRead()` of 1, 2, 16 or 256 bytes | 4, 6, 34, 514 | 29, 41, 217, 3232 ms |
 | `readCo2Offset()`, `readCo2Gain()` with the support check | 10 | 70 ms |
 | `readCo2CalPoints()` | 14 | 95 ms |
+| `readGlobalAdjustmentDate()`, `readCo2AdjustmentDate()` | 12 | 83 ms |
 | Write of one byte, with 150 ms for the flash and the readback | 5 | 187 ms |
 | `writeBusAddress()` with the present address | 9 | 216 ms |
 | `writeBusAddress()` with a free address | 10 | 218 ms |
 | `writeMeasurementInterval()`, with 300 ms for the flash | 8 | 358 ms |
 | `writeCo2Offset()`, `writeCo2Gain()` | 14 | 403 ms |
+| `writeCo2CalPoints()` | 24 | 777 ms |
+| `writeGlobalAdjustmentDate()`, `writeCo2AdjustmentDate()` | 19 | 590 ms |
 | `writePartName()` | 80 | 2993 ms |
 
 ---
@@ -354,6 +357,8 @@ cache during `begin()` or `recover()`. Reserved bits (`0x08`, `0xFC`, and
 `0xFE` respectively) cause `NOT_SUPPORTED`; transport failures retain their
 original status. A failed recovery clears the cache and sets OFFLINE. Then the
 typed calls that need a feature flag return `STATE_UNKNOWN`.
+`readAdjustmentSupport()` reads `0x03..0x06` on demand. The four queries in
+`AdjustmentSupport` each require clear reserved bits in the corresponding byte.
 
 ### 7.2 Firmware / spec identification
 - `0x00` Firmware-Version main
@@ -376,10 +381,27 @@ These exist per physical quantity; for EE871 CO2, relevant block is:
 The generic E2 specification conditions offset/gain access on bit3 of `0x03`,
 and adjustment-point access on bit3 of `0x04`. Bits4..7 of both support bytes
 are reserved. The driver's typed offset/gain reads and writes check `0x03`
-before touching `0x58..0x5B`. `readCo2CalPoints()` checks `0x04` before
-reading `0x5C..0x5F`.
+before touching `0x58..0x5B`. Both `readCo2CalPoints()` and
+`writeCo2CalPoints()` check `0x04` before accessing `0x5C..0x5F`.
 Missing CO2 support or set reserved bits return `NOT_SUPPORTED`.
 Each support check uses two pointer writes and two read frames.
+The point writer stores two unsigned ppm values, low byte first, without
+an ordering constraint. It does not perform calibration (E2 v4.1
+pp. 12–13 and Section 2.4.1.2, EE871 addendum p. 1).
+
+**Last adjustment dates** (E2 v4.1 pp. 12, 14–15 and EE871 addendum p. 1)
+
+| Stored year, month, day | Required support | Typed access |
+| --- | --- | --- |
+| Global `0x80..0x82` | `0x05 == 0x01` | `readGlobalAdjustmentDate()`, `writeGlobalAdjustmentDate()` |
+| CO2 `0x8C..0x8E` | `0x06` bit 3, high nibble clear | `readCo2AdjustmentDate()`, `writeCo2AdjustmentDate()` |
+
+The year byte counts from 2000, so 6 means 2006. Date reads preserve
+the stored bytes even for invalid dates. `AdjustmentDate::isValid()`
+checks only month 1..12 and day 1..31. Writes reject invalid dates before
+traffic. The driver checks the relevant support byte on each typed access.
+Point and date writes verify each byte separately. An uncertain operation
+retains the entire target span for resync.
 
 Raw `customRead()`/`customWrite()` do not enforce these typed capability gates;
 the caller must establish that the selected register exists and permits the
@@ -754,7 +776,7 @@ sampled final ACKs. `observedValidMask` and `matchedMask` distinguish successful
 reads from values matching `requestedValidMask`/`requested`. The derived
 `effect()` summary is `NONE`, `POSSIBLE`, `ACKNOWLEDGED` or `VERIFIED`; partial
 progress remains available in the masks. Interval writes retain their two-byte
-commit and final pair readback. Offset, gain and part-name writes
+commit and final pair readback. Offset, gain, point, date and part-name writes
 use per-byte waits and confirmed readbacks.
 
 The existing pending-target bitmap and sticky first error are the sole owner

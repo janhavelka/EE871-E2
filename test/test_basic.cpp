@@ -5263,6 +5263,280 @@ void test_serial_number_exact_payload_guards_and_failures() {
   TEST_ASSERT_EQUAL_UINT32(0, fake.controlCount(0x10));
 }
 
+// D04-009 to D04-011
+static Status writeMaintenanceVector(EE871::EE871& dev, uint8_t address) {
+  if (address == 0x5C) return dev.writeCo2CalPoints(0xABCD, 0x1234);
+  const AdjustmentDate date{6, 12, 31};
+  return address == 0x80 ? dev.writeGlobalAdjustmentDate(date) : dev.writeCo2AdjustmentDate(date);
+}
+
+static void checkMaintenanceInterruptions(uint8_t start, uint8_t length, PersistentOperation kind) {
+  for (uint8_t index = 0; index < length; ++index) {
+    for (uint8_t fault = 0; fault < 3; ++fault) {
+      FakeE2Transport fake;
+      EE871::EE871 dev;
+      fake.setMemory(5, 1);
+      fake.setMemory(6, 8);
+      TEST_ASSERT_TRUE(beginFakeDevice(dev, fake).ok());
+      const uint8_t target = start + index;
+      if (fault == 0) fake.failNextWriteToAddress(target);
+      if (fault == 1) fake.corruptReadPecAfterNextWrite(target);
+      if (fault == 2) fake.dropNextWriteCommitToAddress(target);
+      const Status st = writeMaintenanceVector(dev, start);
+      TEST_ASSERT_TRUE(st.code == (fault == 0 ? Err::NACK : fault == 1 ? Err::PEC_MISMATCH : Err::E2_ERROR));
+      assertPersistentOperation(dev, kind, start, length, st);
+      const auto result = dev.getLastPersistentOperation();
+      const unsigned prefix = (1U << index) - 1U;
+      const unsigned attempted = (2U << index) - 1U;
+      TEST_ASSERT_EQUAL_HEX16(attempted, result.attemptedMask);
+      TEST_ASSERT_EQUAL_HEX16(fault == 0 ? prefix : attempted, result.possibleEffectMask);
+      TEST_ASSERT_EQUAL_HEX16(fault == 2 ? attempted : prefix, result.observedValidMask);
+      TEST_ASSERT_EQUAL_HEX16(prefix, result.matchedMask);
+      TEST_ASSERT_EQUAL_UINT32(index + 1U, fake.controlCount(0x10));
+      if (index == 0 && fault == 0) {
+        TEST_ASSERT_FALSE(dev.persistentConfigDirty());
+        continue;
+      }
+      // Even the untouched suffix must be pending. Block each byte in turn.
+      for (uint8_t i = 0; i < length; ++i) {
+        fake.corruptNextCustomReadPec(start + i);
+        TEST_ASSERT_TRUE(dev.resyncPersistentConfig().code == Err::PEC_MISMATCH);
+        assertDirtyWithOriginalError(dev, st);
+        assertSamePersistentOperation(result, dev.getLastPersistentOperation());
+      }
+      TEST_ASSERT_TRUE(dev.resyncPersistentConfig().ok());
+      TEST_ASSERT_FALSE(dev.persistentConfigDirty());
+      TEST_ASSERT_EQUAL_UINT32(index + 1U, fake.controlCount(0x10));
+    }
+  }
+}
+
+static void checkVerifiedBytes(const FakeE2Transport& fake, uint8_t start, uint8_t length,
+                               const uint8_t* bytes) {
+  TEST_ASSERT_EQUAL_UINT32(4U + 5U * length, fake.frameCount);
+  for (uint8_t i = 0; i < length; ++i) {
+    const auto* frame = &fake.frames[4 + 5 * i];
+    TEST_ASSERT_EQUAL_HEX8(0x10, frame->control);
+    TEST_ASSERT_EQUAL_HEX8(start + i, frame->address);
+    TEST_ASSERT_EQUAL_HEX8(bytes[i], frame->data);
+    TEST_ASSERT_EQUAL_HEX8((0x10 + start + i + bytes[i]) & 255, frame->pec);
+    TEST_ASSERT_EQUAL_HEX8(bytes[i], fake.memory(start + i));
+    for (size_t pass : {1U, 3U}) {
+      assertPointerFrame(frame[pass], start + i, static_cast<uint8_t>(0x50 + start + i));
+      TEST_ASSERT_EQUAL_HEX8(0x51, frame[pass + 1].control);
+      TEST_ASSERT_EQUAL_HEX8(bytes[i], frame[pass + 1].data);
+    }
+  }
+}
+
+void test_write_co2_cal_points_checks_support_and_verifies_each_ppm_byte() {
+  FakeE2Transport fake;
+  EE871::EE871 dev;
+  TEST_ASSERT_TRUE(dev.writeCo2CalPoints(0, 0).code == Err::NOT_INITIALIZED);
+  TEST_ASSERT_TRUE(beginFakeDevice(dev, fake).ok());
+  fake.setDevicePresent(false);
+  TEST_ASSERT_TRUE(dev.writeCo2CalPoints(1, 2).code == Err::NACK);
+  TEST_ASSERT_FALSE(dev.persistentConfigDirty());
+  fake.setDevicePresent(true);
+  const uint8_t cases[] = {0, 7, 0x18, 0xFF};
+  for (uint8_t flags : cases) {
+    fake.setMemory(4, flags);
+    TEST_ASSERT_TRUE(dev.writeCo2CalPoints(1, 2).code == Err::NOT_SUPPORTED);
+    TEST_ASSERT_EQUAL_UINT32(0, fake.controlCount(0x10));
+    TEST_ASSERT_EQUAL_HEX16(0, dev.getLastPersistentOperation().attemptedMask);
+  }
+  fake.setMemory(3, 0);
+  fake.setMemory(4, 0x0F);
+  fake.corruptNextCustomReadPec(4, 1);
+  TEST_ASSERT_TRUE(dev.writeCo2CalPoints(1, 2).code == Err::PEC_MISMATCH);
+  TEST_ASSERT_EQUAL_UINT32(0, fake.controlCount(0x10));
+  struct Vector { uint16_t lower, upper; uint8_t bytes[4]; };
+  const Vector vectors[] = {{0xABCD, 0x1234, {0xCD, 0xAB, 0x34, 0x12}},
+                            {0, 65535, {0, 0, 255, 255}}, {65535, 0, {255, 255, 0, 0}},
+                            {0, 0, {0, 0, 0, 0}}};
+  for (const auto& v : vectors) {
+    fake.clearFrames();
+    TEST_ASSERT_TRUE(dev.writeCo2CalPoints(v.lower, v.upper).ok());
+    assertPointerFrame(fake.frames[0], 4, 0x54);
+    assertPointerFrame(fake.frames[2], 4, 0x54);
+    checkVerifiedBytes(fake, 0x5C, 4, v.bytes);
+    assertPersistentOperation(dev, PersistentOperation::CO2_CAL_POINTS, 0x5C, 4, Status::Ok());
+    TEST_ASSERT_TRUE(dev.getLastPersistentOperation().effect() == PersistentEffect::VERIFIED);
+  }
+  checkMaintenanceInterruptions(0x5C, 4, PersistentOperation::CO2_CAL_POINTS);
+}
+
+void test_adjustment_support_raw_bytes_independent_queries_and_atomic_output() {
+  FakeE2Transport fake;
+  EE871::EE871 dev;
+  AdjustmentSupport flags{};
+  TEST_ASSERT_TRUE(dev.readAdjustmentSupport(flags).code == Err::NOT_INITIALIZED);
+  TEST_ASSERT_TRUE(beginFakeDevice(dev, fake).ok());
+  for (uint8_t mask = 0; mask < 16; ++mask) {
+    fake.setMemory(3, (mask & 1) ? 0x0F : 0x18);
+    fake.setMemory(4, (mask & 2) ? 8 : 0x88);
+    fake.setMemory(5, (mask & 4) ? 1 : 3);
+    fake.setMemory(6, (mask & 8) ? 0x0F : 0x18);
+    fake.clearFrames();
+    TEST_ASSERT_TRUE(dev.readAdjustmentSupport(flags).ok());
+    TEST_ASSERT_EQUAL_UINT32(10, fake.frameCount);
+    assertPointerFrame(fake.frames[0], 3, 0x53);
+    assertPointerFrame(fake.frames[5], 3, 0x53);
+    TEST_ASSERT_EQUAL_HEX8(fake.memory(3), flags.offsetGain);
+    TEST_ASSERT_EQUAL_HEX8(fake.memory(4), flags.calPoints);
+    TEST_ASSERT_EQUAL_HEX8(fake.memory(5), flags.globalDate);
+    TEST_ASSERT_EQUAL_HEX8(fake.memory(6), flags.co2Date);
+    TEST_ASSERT_EQUAL((mask & 1) != 0, flags.hasCo2OffsetGain());
+    TEST_ASSERT_EQUAL((mask & 2) != 0, flags.hasCo2CalPoints());
+    TEST_ASSERT_EQUAL((mask & 4) != 0, flags.hasGlobalAdjustmentDate());
+    TEST_ASSERT_EQUAL((mask & 8) != 0, flags.hasCo2AdjustmentDate());
+  }
+  for (uint8_t i = 3; i <= 6; ++i) fake.setMemory(i, 0);
+  fake.corruptNextCustomReadPec(6, 1);
+  TEST_ASSERT_TRUE(dev.readAdjustmentSupport(flags).code == Err::PEC_MISMATCH);
+  TEST_ASSERT_EQUAL_HEX8(15, flags.offsetGain);
+  TEST_ASSERT_EQUAL_HEX8(8, flags.calPoints);
+  TEST_ASSERT_EQUAL_HEX8(1, flags.globalDate);
+  TEST_ASSERT_EQUAL_HEX8(15, flags.co2Date);
+  fake.setDevicePresent(false);
+  TEST_ASSERT_TRUE(dev.readAdjustmentSupport(flags).code == Err::NACK);
+  TEST_ASSERT_EQUAL_HEX8(15, flags.offsetGain);
+  fake.setDevicePresent(true);
+  TEST_ASSERT_TRUE(dev.readAdjustmentSupport(flags).ok());
+  TEST_ASSERT_FALSE(flags.hasCo2OffsetGain() || flags.hasCo2CalPoints() ||
+                    flags.hasGlobalAdjustmentDate() || flags.hasCo2AdjustmentDate());
+}
+
+static void checkAdjustmentDate(bool global) {
+  FakeE2Transport fake;
+  EE871::EE871 dev;
+  const uint8_t start = global ? 0x80 : 0x8C;
+  const uint8_t other = global ? 0x8C : 0x80;
+  const uint8_t support = global ? 5 : 6;
+  const auto kind = global ? PersistentOperation::GLOBAL_ADJUSTMENT_DATE
+                           : PersistentOperation::CO2_ADJUSTMENT_DATE;
+  auto write = [&](const AdjustmentDate& date) {
+    return global ? dev.writeGlobalAdjustmentDate(date) : dev.writeCo2AdjustmentDate(date);
+  };
+  AdjustmentDate out{99, 2, 3};
+  auto read = [&]() {
+    return global ? dev.readGlobalAdjustmentDate(out) : dev.readCo2AdjustmentDate(out);
+  };
+  TEST_ASSERT_TRUE(read().code == Err::NOT_INITIALIZED);
+  TEST_ASSERT_TRUE(write({6, 1, 1}).code == Err::NOT_INITIALIZED);
+  TEST_ASSERT_TRUE(beginFakeDevice(dev, fake).ok());
+  const AdjustmentDate invalid[] = {{6, 0, 31}, {6, 13, 1}, {6, 1, 0}, {6, 12, 32}};
+  for (const auto& date : invalid) {
+    fake.resetElapsed();
+    TEST_ASSERT_FALSE(date.isValid());
+    TEST_ASSERT_TRUE(write(date).code == Err::OUT_OF_RANGE);
+    TEST_ASSERT_EQUAL_UINT32(0, fake.elapsedUs());
+    TEST_ASSERT_EQUAL_HEX16(0, dev.getLastPersistentOperation().attemptedMask);
+  }
+  for (uint8_t mask = 0; mask < 4; ++mask) {
+    fake.setMemory(5, (mask & 1) ? 1 : 0);
+    fake.setMemory(6, (mask & 2) ? 15 : 7);
+    const bool supported = (mask & (global ? 1 : 2)) != 0;
+    fake.clearFrames();
+    const auto st = read();
+    TEST_ASSERT_TRUE(st.code == (supported ? Err::OK : Err::NOT_SUPPORTED));
+    TEST_ASSERT_EQUAL_UINT32(supported ? 12 : 4, fake.frameCount);
+    assertPointerFrame(fake.frames[0], support, global ? 0x55 : 0x56);
+    if (supported) {
+      assertPointerFrame(fake.frames[4], start, global ? 0xD0 : 0xDC);
+      assertPointerFrame(fake.frames[8], start, global ? 0xD0 : 0xDC);
+      TEST_ASSERT_FALSE(out.isValid());
+    } else {
+      TEST_ASSERT_TRUE(write({6, 12, 31}).code == Err::NOT_SUPPORTED);
+    }
+  }
+  fake.setMemory(support, global ? 3 : 0x18);
+  TEST_ASSERT_TRUE(read().code == Err::NOT_SUPPORTED);
+  TEST_ASSERT_TRUE(write({6, 12, 31}).code == Err::NOT_SUPPORTED);
+  TEST_ASSERT_EQUAL_UINT32(0, fake.controlCount(0x10));
+  fake.setMemory(support, global ? 1 : 8);
+  fake.setMemory(other, 77);
+  fake.setMemory(other + 1, 8);
+  fake.setMemory(other + 2, 9);
+  for (const auto& date : invalid) {
+    fake.setMemory(start, date.year);
+    fake.setMemory(start + 1, date.month);
+    fake.setMemory(start + 2, date.day);
+    TEST_ASSERT_TRUE(read().ok());
+    TEST_ASSERT_FALSE(out.isValid());
+    TEST_ASSERT_EQUAL_UINT8(date.year, out.year);
+    TEST_ASSERT_EQUAL_UINT8(date.month, out.month);
+    TEST_ASSERT_EQUAL_UINT8(date.day, out.day);
+  }
+  const AdjustmentDate valid[] = {{0, 1, 1}, {255, 2, 31}, {6, 12, 31}};
+  for (const auto& date : valid) {
+    fake.clearFrames();
+    TEST_ASSERT_TRUE(date.isValid());
+    TEST_ASSERT_TRUE(write(date).ok());
+    const uint8_t bytes[] = {date.year, date.month, date.day};
+    assertPointerFrame(fake.frames[0], support, global ? 0x55 : 0x56);
+    checkVerifiedBytes(fake, start, 3, bytes);
+    assertPersistentOperation(dev, kind, start, 3, Status::Ok());
+    TEST_ASSERT_TRUE(dev.getLastPersistentOperation().effect() == PersistentEffect::VERIFIED);
+    TEST_ASSERT_TRUE(read().ok() && out.isValid());
+    TEST_ASSERT_EQUAL_UINT8(date.year, out.year);
+    TEST_ASSERT_EQUAL_UINT8(date.month, out.month);
+    TEST_ASSERT_EQUAL_UINT8(date.day, out.day);
+    TEST_ASSERT_EQUAL_UINT8(77, fake.memory(other));
+    TEST_ASSERT_EQUAL_UINT8(8, fake.memory(other + 1));
+    TEST_ASSERT_EQUAL_UINT8(9, fake.memory(other + 2));
+  }
+  TEST_ASSERT_EQUAL_UINT16(2006, 2000 + out.year);
+  fake.setMemory(start, 5);
+  for (uint8_t i = 0; i < 3; ++i) {
+    fake.corruptNextCustomReadPec(start + i, 1);
+    TEST_ASSERT_TRUE(read().code == Err::PEC_MISMATCH);
+    TEST_ASSERT_EQUAL_UINT8(6, out.year);
+    TEST_ASSERT_EQUAL_UINT8(12, out.month);
+    TEST_ASSERT_EQUAL_UINT8(31, out.day);
+  }
+  fake.setDevicePresent(false);
+  TEST_ASSERT_TRUE(read().code == Err::NACK);
+  TEST_ASSERT_TRUE(write({6, 1, 1}).code == Err::NACK);
+  TEST_ASSERT_TRUE(dev.state() == DriverState::DEGRADED);
+  TEST_ASSERT_FALSE(dev.persistentConfigDirty());
+  checkMaintenanceInterruptions(start, 3, kind);
+}
+
+void test_global_adjustment_date_guards_storage_and_interruptions() {
+  checkAdjustmentDate(true);
+}
+
+void test_co2_adjustment_date_guards_storage_and_interruptions() {
+  checkAdjustmentDate(false);
+}
+
+void test_new_maintenance_timing_bounds() {
+  const uint64_t expected[][3] = {
+      {6124640, 1370398, 50492320}, {2007320, 79528, 5191160}, {4766590, 1034741, 38307670}};
+  const OperationKind kinds[] = {OperationKind::CO2_CAL_POINTS_WRITE,
+                                 OperationKind::ADJUSTMENT_DATE_READ, OperationKind::ADJUSTMENT_DATE_WRITE};
+  for (uint8_t profile = 0; profile < 3; ++profile) {
+    RequestedDelayBus bus;
+    Config cfg = bus.config(true);
+    setRequestedDelayProfile(cfg, profile);
+    bus.fake.setMemory(5, 1);
+    bus.fake.setMemory(6, 8);
+    EE871::EE871 dev;
+    TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+    for (uint8_t i = 0; i < 3; ++i) {
+      const auto bound = requestedBound(cfg, kinds[i]);
+      TEST_ASSERT_EQUAL_UINT64(expected[i][profile], bound);
+      bus.record();
+      AdjustmentDate date{};
+      if (i == 0) TEST_ASSERT_TRUE(dev.writeCo2CalPoints(123, 456).ok());
+      if (i == 1) TEST_ASSERT_TRUE(dev.readCo2AdjustmentDate(date).ok());
+      if (i == 2) TEST_ASSERT_TRUE(dev.writeGlobalAdjustmentDate({6, 1, 2}).ok());
+      TEST_ASSERT_LESS_OR_EQUAL_UINT64(bound, bus.requestedUs);
+    }
+  }
+}
+
 // Another probe could stand at the same address after invalidateDeviceState().
 void test_invalidated_capabilities_refuse_typed_calls_until_recover() {
   FakeE2Transport fake;
@@ -5557,11 +5831,14 @@ void test_normal_times_are_those_of_the_protocol_guide() {
       {"customRead 256", [] { uint8_t v[256]; return dev.customRead(0, v, 256); }, CUSTOM + 510 * READ, 3232},
       {"readCo2Offset", [] { int16_t v; return dev.readCo2Offset(v); }, 2 * CUSTOM + 2 * READ, 70},
       {"readCo2CalPoints", [] { uint16_t a, b; return dev.readCo2CalPoints(a, b); }, 2 * CUSTOM + 6 * READ, 95},
+      {"readCo2AdjustmentDate", [] { AdjustmentDate v; return dev.readCo2AdjustmentDate(v); }, 2 * CUSTOM + 4 * READ, 83},
       {"writeCo2Filter", [] { return dev.writeCo2Filter(3); }, STORED, 187},
       {"writeBusAddress same", [] { return dev.writeBusAddress(0); }, CUSTOM + STORED, 216},
       {"writeBusAddress other", [] { return dev.writeBusAddress(3); }, CUSTOM + 2500 + STORED, 218},
       {"writeMeasurementInterval", [] { return dev.writeMeasurementInterval(200); }, 2 * WRITE + 300000 + CUSTOM + 2 * READ, 358},
       {"writeCo2Offset", [] { return dev.writeCo2Offset(3); }, CUSTOM + 2 * STORED, 403},
+      {"writeCo2CalPoints", [] { return dev.writeCo2CalPoints(1, 2); }, CUSTOM + 4 * STORED, 777},
+      {"writeCo2AdjustmentDate", [] { return dev.writeCo2AdjustmentDate({26, 12, 31}); }, CUSTOM + 3 * STORED, 590},
       {"writePartName", [] { const uint8_t v[16] = {}; return dev.writePartName(v); }, 16 * STORED, 2993},
   };
   for (const Row& row : rows) {
@@ -5581,6 +5858,10 @@ void test_failed_reads_leave_every_output_unchanged() {
   uint8_t a = 0xA5, b = 0x5A;
   uint16_t word = 0xBEEF;
   int8_t factor = -7;
+  AdjustmentSupport support;
+  support.calPoints = 0x77;
+  AdjustmentDate date;
+  date.year = 99;
   uint8_t block[16];
   std::memset(block, 0x3C, sizeof(block));
   // The first pass is good here, so the unconfirmed bytes are already known.
@@ -5600,12 +5881,15 @@ void test_failed_reads_leave_every_output_unchanged() {
       dev.readBusAddress(a), dev.readCo2Filter(a), dev.readOperatingMode(a),
       dev.readFirmwareVersion(a, b), dev.readGroup(word), dev.readU16(0xC, 0xD, word),
       dev.readCo2Fast(word), dev.readCo2Average(word), dev.readMeasurementInterval(word),
-      dev.readCo2IntervalFactor(factor)};
+      dev.readCo2IntervalFactor(factor), dev.readAdjustmentSupport(support),
+      dev.readGlobalAdjustmentDate(date), dev.readCo2AdjustmentDate(date)};
   for (const Status& st : failed) TEST_ASSERT_TRUE(st.code == Err::PEC_MISMATCH);
   TEST_ASSERT_EQUAL_HEX8(0xA5, a);
   TEST_ASSERT_EQUAL_HEX8(0x5A, b);
   TEST_ASSERT_EQUAL_HEX16(0xBEEF, word);
   TEST_ASSERT_EQUAL_INT8(-7, factor);
+  TEST_ASSERT_EQUAL_HEX8(0x77, support.calPoints);
+  TEST_ASSERT_EQUAL_UINT8(99, date.year);
 }
 
 // C1h and D9h change by themselves, so two good passes can differ.
@@ -5718,7 +6002,8 @@ void test_identity_and_configuration_readers_use_their_own_register() {
   TEST_ASSERT_FALSE(EE871::EE871::hasCo2Error(0xF7));
 }
 
-// E2 v4.1 is the E2 interface specification, AN1611-1 the note for EE871.
+// tools/check_driver_tables.py compares this table with CommandTable.h and fails on a constant
+// that has no row here. E2 v4.1 is the E2 interface specification, AN1611-1 the note for EE871.
 void test_command_table_matches_the_documents() {
   struct Row { const char* name; uint32_t value; uint32_t literal; const char* place; };
 #define CONSTANT(name, literal, place) {#name, cmd::name, literal, place}
@@ -5847,6 +6132,11 @@ int main() {
   RUN_TEST(test_live_register_that_changes_between_the_passes_is_no_bus_fault);
   RUN_TEST(test_failure_streak_stops_at_255);
   RUN_TEST(test_identity_and_configuration_readers_use_their_own_register);
+  RUN_TEST(test_write_co2_cal_points_checks_support_and_verifies_each_ppm_byte);
+  RUN_TEST(test_adjustment_support_raw_bytes_independent_queries_and_atomic_output);
+  RUN_TEST(test_global_adjustment_date_guards_storage_and_interruptions);
+  RUN_TEST(test_co2_adjustment_date_guards_storage_and_interruptions);
+  RUN_TEST(test_new_maintenance_timing_bounds);
   RUN_TEST(test_dropped_pointer_cannot_authorize_offset_or_gain);
   RUN_TEST(test_custom_block_and_interval_require_two_matching_passes);
   RUN_TEST(test_dropped_readback_pointer_never_verifies_an_unconfirmed_byte);

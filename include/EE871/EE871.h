@@ -40,6 +40,9 @@ enum class OperationKind : uint8_t {
   BUS_RESET,          ///< busReset(): nine releases plus STOP, allowing pending flash.
   PERSISTENT_RESYNC,   ///< resyncPersistentConfig(): all 256 pending targets and supported branches.
   CO2_CHECKED_SAMPLE,  ///< Checked fast/average sample, including optional error-code read.
+  CO2_CAL_POINTS_WRITE, ///< Support check and four verified ppm bytes.
+  ADJUSTMENT_DATE_READ, ///< Global or CO2 date with support check.
+  ADJUSTMENT_DATE_WRITE ///< Global or CO2 support check and three verified bytes.
 };
 
 /// Sum of maximum requested protocol waits/delays under the configured callback contract.
@@ -79,6 +82,44 @@ enum class PersistentOperation : uint8_t {
   AUTO_ADJUST,          ///< startAutoAdjust() requests calibration. Completion is separate.
   CO2_OFFSET,           ///< writeCo2Offset() targets the signed offset at 0x58/0x59.
   CO2_GAIN,             ///< writeCo2Gain() targets the raw gain at 0x5A/0x5B.
+  CO2_CAL_POINTS,       ///< Stored lower and upper ppm at 0x5C..0x5F.
+  GLOBAL_ADJUSTMENT_DATE, ///< Global date at 0x80..0x82.
+  CO2_ADJUSTMENT_DATE   ///< CO2 date at 0x8C..0x8E.
+};
+
+/// Last adjustment date as stored by the probe.
+struct AdjustmentDate {
+  uint8_t year = 0;  ///< Years since 2000. A value of 6 means 2006.
+  uint8_t month = 0; ///< Month from 1 to 12.
+  uint8_t day = 0;   ///< Day from 1 to 31.
+
+  /// Check the month and day ranges only. All year bytes are accepted.
+  bool isValid() const {
+    return month >= 1 && month <= 12 && day >= 1 && day <= 31;
+  }
+};
+
+/// Raw adjustment support bytes. Each query rejects reserved bits in its own byte.
+struct AdjustmentSupport {
+  uint8_t offsetGain = 0; ///< 0x03, offset and gain.
+  uint8_t calPoints = 0;  ///< 0x04, adjustment points.
+  uint8_t globalDate = 0; ///< 0x05, global date.
+  uint8_t co2Date = 0;    ///< 0x06, per-quantity dates.
+
+  /// Whether CO2 offset and gain are supported.
+  bool hasCo2OffsetGain() const { return supportsCo2(offsetGain); }
+  /// Whether CO2 point storage is supported.
+  bool hasCo2CalPoints() const { return supportsCo2(calPoints); }
+  /// Whether the global adjustment date is supported.
+  bool hasGlobalAdjustmentDate() const { return globalDate == cmd::GLOBAL_DATE_MASK; }
+  /// Whether the CO2 adjustment date is supported.
+  bool hasCo2AdjustmentDate() const { return supportsCo2(co2Date); }
+
+private:
+  static bool supportsCo2(uint8_t flags) {
+    return (flags & (cmd::ADJUSTMENT_SUPPORT_RESERVED_MASK | cmd::ADJUSTMENT_CO2_MASK)) ==
+           cmd::ADJUSTMENT_CO2_MASK;
+  }
 };
 
 /// Aggregate evidence about the requested register bytes, not physical outcomes.
@@ -248,6 +289,8 @@ struct SettingsSnapshot {
 /// | writeCo2Filter() | 1 | all, their meaning is not documented |
 /// | writeOperatingMode() | 1 | 0..3, each bit only if supported |
 /// | writeCo2Offset(), writeCo2Gain() | 2 | all. They change every later CO2 value |
+/// | writeCo2CalPoints() | 4 | all |
+/// | writeGlobalAdjustmentDate(), writeCo2AdjustmentDate() | 3 | month 1..12, day 1..31 |
 /// | writePartName() | 16 | all |
 /// | writeBusAddress() | 1 | 0..7, nobody else may answer there |
 /// | startAutoAdjust() | 1 | Nothing stops it. It overwrites the adjustment |
@@ -883,6 +926,33 @@ public:
   /// @return Status::Ok() when both 16-bit values are read.
   Status readCo2CalPoints(uint16_t& lower, uint16_t& upper);
 
+  /// Store two unsigned ppm values in 0x5C..0x5F. This does not calibrate the probe.
+  /// Maintenance only. Requires valid 0x04 bit 3. No ordering check is applied.
+  /// Each byte is written and verified separately. Uncertainty marks all four dirty.
+  Status writeCo2CalPoints(uint16_t lower, uint16_t upper);
+
+  /// Read raw support bytes 0x03..0x06. Output changes only on success.
+  /// Use the individual queries to check reserved bits and support.
+  Status readAdjustmentSupport(AdjustmentSupport& out);
+
+  /// Read 0x80..0x82 when 0x05 is 0x01. Output changes only on success.
+  /// Stored bytes can be invalid. Check AdjustmentDate::isValid().
+  Status readGlobalAdjustmentDate(AdjustmentDate& out);
+
+  /// Read 0x8C..0x8E when 0x06 advertises CO2 with clear reserved bits.
+  /// Output changes only on success. Check AdjustmentDate::isValid() before use.
+  Status readCo2AdjustmentDate(AdjustmentDate& out);
+
+  /// Maintenance only. Store the global date after checking support at 0x05.
+  /// Invalid dates return OUT_OF_RANGE before I/O. Verify each byte separately.
+  /// An uncertain write marks all three bytes dirty.
+  Status writeGlobalAdjustmentDate(const AdjustmentDate& date);
+
+  /// Maintenance only. Store the CO2 date after checking support at 0x06.
+  /// Invalid dates return OUT_OF_RANGE before I/O. Verify each byte separately.
+  /// An uncertain write marks all three bytes dirty.
+  Status writeCo2AdjustmentDate(const AdjustmentDate& date);
+
   // =========================================================================
   // Status / Measurements
   // =========================================================================
@@ -1015,6 +1085,8 @@ private:
   Status _writeMeasurementInterval(uint16_t intervalDeciSeconds);
   Status _writeCo2AdjustmentPair(uint8_t lowAddress, uint16_t value);
   Status _requireDateSupport(uint8_t start);
+  Status _readAdjustmentDate(uint8_t start, AdjustmentDate& out);
+  Status _writeAdjustmentDate(uint8_t start, const AdjustmentDate& date);
   enum class CustomReadMode : uint8_t { TRACKED, RAW, READBACK };
   Status _readCustomConfirmed(uint8_t address, uint8_t* data, size_t length, CustomReadMode mode);
   Status _readPersistentBack(uint8_t address, uint8_t* data, uint8_t length);

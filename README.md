@@ -266,6 +266,70 @@ Where this matters, read again and compare.
 `NOT_SUPPORTED` before traffic. For raw diagnostics use `customRead(0xCB, raw)`
 with a `uint8_t`. The typed read leaves its output unchanged on failure.
 
+`readAdjustmentSupport()` returns the four raw bytes in `AdjustmentSupport`.
+Each query below rejects reserved bits in its own byte. The typed calls
+check support on demand. Missing or malformed support returns `NOT_SUPPORTED`
+before accessing the target. Each support check costs four frames.
+
+| Query | Required flags | Typed access |
+| --- | --- | --- |
+| `hasCo2OffsetGain()` | `0x03` bit 3, high nibble clear | CO2 offset and gain reads and writes |
+| `hasCo2CalPoints()` | `0x04` bit 3, high nibble clear | `readCo2CalPoints()`, `writeCo2CalPoints(lower, upper)` |
+| `hasGlobalAdjustmentDate()` | `0x05` equals `0x01` | `readGlobalAdjustmentDate()`, `writeGlobalAdjustmentDate()` |
+| `hasCo2AdjustmentDate()` | `0x06` bit 3, high nibble clear | `readCo2AdjustmentDate()`, `writeCo2AdjustmentDate()` |
+
+Point writes store two unsigned 16-bit ppm values in any order. They do
+not calibrate the probe. `AdjustmentDate` holds years since 2000, month and
+day. A year of 6 means 2006. Date reads return the stored bytes even for
+invalid dates. Support and date reads change output only on success.
+`isValid()` checks month 1..12 and day 1..31 only. Writes reject invalid
+dates with `OUT_OF_RANGE` before traffic. These writes are maintenance calls.
+
+## Chip Functions
+
+All functions of the E2 v4.1 specification and of AN1611-1, with the calls that
+use them. The first column is the control byte at device address 0, or the
+address in the custom memory. `tools/check_driver_tables.py` compares this table
+with the code.
+
+| Place | Function | Calls |
+| --- | --- | --- |
+| Control `0x11`, `0x41` | Sensor group | `readGroup()`, `probe()` |
+| Control `0x21` | Sensor subgroup | `readSubgroup()`, `probe()` |
+| Control `0x31` | Available physical measurements | `readAvailableMeasurements()`, `probe()` |
+| Control `0x50` | Custom pointer | `setCustomPointer()` |
+| Control `0x51` | Read at the custom pointer | `customRead()`, `readControlByte()` |
+| Control `0x10` | Direct write to the custom memory | `customWrite()` |
+| Control `0x71` | Status byte and measurement trigger | `readStatus()`, `readCo2FastSample()`, `readCo2AverageSample()` |
+| Control `0x81` to `0xB1` | Measurement values 1 and 2 | No call: not defined for the EE871 (AN1611-1, 1). |
+| Control `0xC1`, `0xD1` | Measurement value 3, the fast CO2 value | `readCo2Fast()`, `readCo2FastSample()` |
+| Control `0xE1`, `0xF1` | Measurement value 4, the average of 11 CO2 values | `readCo2Average()`, `readCo2AverageSample()` |
+| Address `0x00`, `0x01` | Firmware version | `readFirmwareVersion()` |
+| Address `0x02` | E2 specification version | `readE2SpecVersion()` |
+| Address `0x03` to `0x06` | Support of adjustment values and dates | `readAdjustmentSupport()` |
+| Address `0x07` | Support of operating functions | `readOperatingFunctions()`, `hasFilterConfig()` and the other queries |
+| Address `0x08` | Support of operating modes | `readOperatingModeSupport()`, `hasLowPowerMode()`, `hasE2Priority()` |
+| Address `0x09` | Support of special features | `readSpecialFeatures()`, `hasAutoAdjust()` |
+| Address `0x40` to `0x57` | Adjustment of humidity, temperature and air velocity | No call: the EE871 measures only CO2. |
+| Address `0x58`, `0x59` | CO2 offset | `readCo2Offset()`, `writeCo2Offset()` |
+| Address `0x5A`, `0x5B` | CO2 gain | `readCo2Gain()`, `writeCo2Gain()` |
+| Address `0x5C` to `0x5F` | CO2 adjustment points | `readCo2CalPoints()`, `writeCo2CalPoints()` |
+| Address `0x80` to `0x82` | Date of the last adjustment | `readGlobalAdjustmentDate()`, `writeGlobalAdjustmentDate()` |
+| Address `0x83` to `0x8B` | Adjustment dates of humidity, temperature and air velocity | No call: the EE871 measures only CO2. |
+| Address `0x8C` to `0x8E` | Date of the last CO2 adjustment | `readCo2AdjustmentDate()`, `writeCo2AdjustmentDate()` |
+| Address `0xA0` to `0xAF` | Serial number | `readSerialNumber()` |
+| Address `0xB0` to `0xBF` | Part name | `readPartName()`, `writePartName()` |
+| Address `0xC0` | Bus address | `readBusAddress()`, `writeBusAddress()` |
+| Address `0xC1` | Error code | `readErrorCode()`. No document says what a write does. |
+| Address `0xC6`, `0xC7` | Global measurement interval | `readMeasurementInterval()`, `writeMeasurementInterval()` |
+| Address `0xC8` to `0xCA` | Interval factors of humidity, temperature and air velocity | No call: the EE871 measures only CO2. |
+| Address `0xCB` | CO2 interval factor | `readCo2IntervalFactor()`, `writeCo2IntervalFactor()` |
+| Address `0xD0` to `0xD2` | Filters of humidity, temperature and air velocity | No call: the EE871 measures only CO2. |
+| Address `0xD3` | CO2 filter | `readCo2Filter()`, `writeCo2Filter()` |
+| Address `0xD8` | Operating mode | `readOperatingMode()`, `writeOperatingMode()` |
+| Address `0xD9` | Auto adjustment | `readAutoAdjustStatus()`, `startAutoAdjust()` |
+| Address `0xFE`, `0xFF` | Value of the custom pointer | No call: a read there needs the pointer at `0xFE` first, so it shows nothing new. |
+
 ## Health Monitoring
 
 ```cpp
@@ -461,7 +525,7 @@ well as success; they are conservative budgets, not measured execution times.
 | `CO2_PAIR_READ` / raw MV3 or MV4 | `2*Q` | 311,220 |
 | `CO2_CHECKED_SAMPLE` / checked fast or average | `3*Q + C(1)`, including optional error detail | 1,159,270 |
 | `CUSTOM_READ`, address 0, count 256 | `C(256)` | 80,053,540 |
-| `CUSTOM_READ`, address 3, count 4 | `C(4)` | 1,626,100 |
+| `CUSTOM_READ`, address 3, count 4 / adjustment support | `C(4)` | 1,626,100 |
 | `CUSTOM_WRITE`, ordinary byte | `D` | 1,358,050 |
 | `CUSTOM_WRITE`, address `0xC0` | `C(1) + R + D`, including the look at the old and the new address | 2,206,100 |
 | `INTERVAL_WRITE` | `I = 2*F + 1000*intervalWriteDelayMs + C(2)` | 2,334,880 |
@@ -469,6 +533,9 @@ well as success; they are conservative budgets, not measured execution times.
 | `CO2_ADJUSTMENT_READ` / offset or gain | `C(1) + C(2)`, including support read | 1,696,100 |
 | `CO2_CAL_POINTS_READ` | `C(1) + C(4)`, including support read | 2,318,540 |
 | `CO2_ADJUSTMENT_WRITE` / offset or gain | `C(1) + 2*D`, each byte verified | 3,408,540 |
+| `CO2_CAL_POINTS_WRITE` | `C(1) + 4*D` | 6,124,640 |
+| `ADJUSTMENT_DATE_READ` / either date | `C(1) + C(3)` | 2,007,320 |
+| `ADJUSTMENT_DATE_WRITE` / either date | `C(1) + 3*D` | 4,766,590 |
 | `PART_NAME_WRITE` | `16*D` | 21,728,800 |
 | `AUTO_ADJUST_START` | `C(1) + D`, including status preflight | 2,050,490 |
 | `PROBE` | `4*R`, strict identity and CO2 capability | 622,440 |

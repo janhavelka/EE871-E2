@@ -499,6 +499,15 @@ Status EE871::operationTimingBound(const Config& config, OperationKind operation
     case OperationKind::CO2_ADJUSTMENT_WRITE:
       customBlocks(3, 3); writes = 2; writeWaits = 2;
       break;
+    case OperationKind::CO2_CAL_POINTS_WRITE:
+      customBlocks(5, 5); writes = 4; writeWaits = 4;
+      break;
+    case OperationKind::ADJUSTMENT_DATE_READ:
+      customBlocks(2, 4);
+      break;
+    case OperationKind::ADJUSTMENT_DATE_WRITE:
+      customBlocks(4, 4); writes = 3; writeWaits = 3;
+      break;
     case OperationKind::PART_NAME_WRITE:
       customBlocks(cmd::CUSTOM_PART_NAME_LEN, cmd::CUSTOM_PART_NAME_LEN);
       writes = writeWaits = cmd::CUSTOM_PART_NAME_LEN;
@@ -1537,6 +1546,29 @@ Status EE871::readCo2CalPoints(uint16_t& lower, uint16_t& upper) {
   return Status::Ok();
 }
 
+Status EE871::writeCo2CalPoints(uint16_t lower, uint16_t upper) {
+  const uint8_t bytes[] = {static_cast<uint8_t>(lower), static_cast<uint8_t>(lower >> 8),
+                           static_cast<uint8_t>(upper), static_cast<uint8_t>(upper >> 8)};
+  _beginPersistentOperation(PersistentOperation::CO2_CAL_POINTS, cmd::CUSTOM_CO2_POINT_L_L,
+                            bytes, sizeof(bytes));
+  Status st = _requireCo2AdjustmentSupport(cmd::CUSTOM_ADJUSTMENT_POINT_SUPPORT);
+  for (uint8_t i = 0; st.ok() && i < sizeof(bytes); ++i) {
+    st = _customWriteDirect(cmd::CUSTOM_CO2_POINT_L_L + i, bytes[i]);
+  }
+  return _finishPersistentOperation(st);
+}
+
+Status EE871::readAdjustmentSupport(AdjustmentSupport& out) {
+  uint8_t flags[4] = {};
+  const Status st = customRead(cmd::CUSTOM_ADJUSTMENT_SUPPORT, flags, sizeof(flags));
+  if (!st.ok()) return st;
+  out.offsetGain = flags[0];
+  out.calPoints = flags[1];
+  out.globalDate = flags[2];
+  out.co2Date = flags[3];
+  return Status::Ok();
+}
+
 Status EE871::_requireDateSupport(uint8_t start) {
   if (start == cmd::CUSTOM_CO2_ADJUSTMENT_DATE) {
     return _requireCo2AdjustmentSupport(cmd::CUSTOM_CO2_DATE_SUPPORT);
@@ -1549,6 +1581,52 @@ Status EE871::_requireDateSupport(uint8_t start) {
     return Status::Error(Err::NOT_SUPPORTED, "Global adjustment date not supported", detail);
   }
   return Status::Ok();
+}
+
+Status EE871::readGlobalAdjustmentDate(AdjustmentDate& out) {
+  return _readAdjustmentDate(cmd::CUSTOM_GLOBAL_ADJUSTMENT_DATE, out);
+}
+
+Status EE871::readCo2AdjustmentDate(AdjustmentDate& out) {
+  return _readAdjustmentDate(cmd::CUSTOM_CO2_ADJUSTMENT_DATE, out);
+}
+
+Status EE871::_readAdjustmentDate(uint8_t start, AdjustmentDate& out) {
+  Status st = _requireDateSupport(start);
+  if (!st.ok()) return st;
+  uint8_t bytes[cmd::ADJUSTMENT_DATE_LEN] = {};
+  st = customRead(start, bytes, sizeof(bytes));
+  if (!st.ok()) return st;
+  out.year = bytes[0];
+  out.month = bytes[1];
+  out.day = bytes[2];
+  return Status::Ok();
+}
+
+Status EE871::writeGlobalAdjustmentDate(const AdjustmentDate& date) {
+  return _writeAdjustmentDate(cmd::CUSTOM_GLOBAL_ADJUSTMENT_DATE, date);
+}
+
+Status EE871::writeCo2AdjustmentDate(const AdjustmentDate& date) {
+  return _writeAdjustmentDate(cmd::CUSTOM_CO2_ADJUSTMENT_DATE, date);
+}
+
+Status EE871::_writeAdjustmentDate(uint8_t start, const AdjustmentDate& date) {
+  const auto operation = start == cmd::CUSTOM_GLOBAL_ADJUSTMENT_DATE
+      ? PersistentOperation::GLOBAL_ADJUSTMENT_DATE : PersistentOperation::CO2_ADJUSTMENT_DATE;
+  const uint8_t bytes[] = {date.year, date.month, date.day};
+  _beginPersistentOperation(operation, start, bytes, sizeof(bytes));
+  if (!_initialized) {
+    return _finishPersistentOperation(Status::Error(Err::NOT_INITIALIZED, "Driver not initialized"));
+  }
+  if (!date.isValid()) {
+    return _finishPersistentOperation(Status::Error(Err::OUT_OF_RANGE, "Invalid adjustment date"));
+  }
+  Status st = _requireDateSupport(start);
+  for (uint8_t i = 0; st.ok() && i < sizeof(bytes); ++i) {
+    st = _customWriteDirect(start + i, bytes[i]);
+  }
+  return _finishPersistentOperation(st);
 }
 
 // ============================================================================

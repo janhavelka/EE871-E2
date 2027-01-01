@@ -84,7 +84,7 @@ examples/
                           E2Diagnostics.h, BuildConfig.h)
   idf/                  - Native ESP-IDF example project and E2 GPIO transport
 test/                   - Native unit tests plus fake transport support
-tools/                  - HIL runner, soak runner, contract-check scripts
+tools/                  - HIL runner, soak runner, contract-check and table-check scripts
 scripts/                - Version generator, portable PlatformIO wrapper
 docs/                   - Maintained docs, protocol reference, vendor PDFs/extracts
 platformio.ini
