@@ -174,30 +174,32 @@ int main() {
             # Independent review of the operation graph gives START 25,300 us,
             # ordinary STOP 25,310 us, read 155,610 us and pointer 190,610 us.
             # A retry adds one control-NACK frame (85,610 us) plus a 1,000 us pause.
-            # Persistent pairs differ: interval shares one readback pointer,
-            # while offset/gain verify each byte with its own pointer/read.
+            # Custom memory is read in two passes, each with its own pointer.
+            # Persistent pairs differ: interval shares one readback block,
+            # while offset/gain verify each byte with its own block.
             expected = {
                 "Control read (group low)": 155610,
                 "Status read (configured retries)": 415440 if scenario == 1 else 155610,
                 "Raw MV3/MV4 pair": 830880 if scenario == 1 else 311220,
-                "Checked sample (including error detail)": 1592540 if scenario == 1 else 813050,
+                "Checked sample (including error detail)": 1938760 if scenario == 1 else 1159270,
                 "Volatile custom pointer": 190610,
-                "Custom block read (0x00..0xFF)": 40026770,
-                "Verified custom byte (filter)": 861830 if scenario == 2 else 1011830,
-                "Raw interval byte (companion + pair)": 1879270 if scenario == 2 else 2179270,
-                "Interval pair write": 1533050 if scenario == 2 else 1833050,
-                "Offset/gain read (including support)": 848050,
-                "Calibration points read (including support)": 1159270,
-                "Offset/gain write (including support)": 2069880 if scenario == 2 else 2369880,
-                "Part-name write (16 bytes)": 13789280 if scenario == 2 else 16189280,
-                "Auto-adjust preflight + request": 1208050 if scenario == 2 else 1358050,
-                "Begin (including possible reset)": 4781990,
+                "Custom block read (0x00..0xFF)": 80053540,
+                "Verified custom byte (filter)": 1208050 if scenario == 2 else 1358050,
+                "Raw interval byte (companion + pair)": 2727320 if scenario == 2 else 3027320,
+                "Interval pair write": 2034880 if scenario == 2 else 2334880,
+                "Offset/gain read (including support)": 1696100,
+                "Calibration points read (including support)": 2318540,
+                "Offset/gain write (including support)": 3108540 if scenario == 2 else 3408540,
+                "Part-name write (16 bytes)": 19328800 if scenario == 2 else 21728800,
+                "Auto-adjust preflight + request": 1900490 if scenario == 2 else 2050490,
+                "Begin (including possible reset)": 5439430,
                 "Probe": 622440,
-                "Recover": 4781990,
+                "Recover": 5439430,
                 "Bus reset": 3502110,
                 # Baseline interval, auto-adjust idle, adjustment support and
-                # calibration/name blocks, 256 pending reads, four point-support reads.
-                "Persistent resync (all 256 pending targets)": 94704890,
+                # calibration/name blocks, 256 pending reads, four point and two date
+                # support reads.
+                "Persistent resync (all 256 pending targets)": 190794660,
             }
             self.assertEqual(expected, values)
             self.assertEqual([], runner.parse_status(capture).get("statuses", []))
@@ -309,6 +311,7 @@ void exercise(const char* name) {
                       std::optional<Err> status = Err::OK, unsigned interval = 150) {
     std::fprintf(stderr, "%s: %s\n", name, input);
     EE871Test::FakeE2Transport fake;
+    fake.setDeviceAddress(0);
     Shell cli;
     assert(cli.device.begin(fake.makeConfig()).ok());
     const auto before = fake.controlCount(0x10);
@@ -353,6 +356,7 @@ void exercise(const char* name) {
   check("interval 149", Op::MEASUREMENT_INTERVAL, 0, Err::OUT_OF_RANGE);
 
   EE871Test::FakeE2Transport fake;
+  fake.setDeviceAddress(0);
   Shell cli;
   assert(cli.device.begin(fake.makeConfig()).ok());
   cli.processCommand("addr 3");

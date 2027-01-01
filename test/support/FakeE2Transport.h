@@ -12,9 +12,31 @@ namespace EE871Test {
 
 class FakeE2Transport {
 public:
+  struct Frame {
+    uint32_t startUs, firstFallUs, stopRiseUs, stopUs;
+    uint8_t control, address, data, pec;
+    uint8_t clocks, dataAckClock, pecAckClock;
+    bool dataAckHigh, pecAckHigh, releasedAfterData, releasedAfterPec;
+  };
+  static constexpr size_t FRAME_CAPACITY = 40;
+  Frame frames[FRAME_CAPACITY] = {};
+  size_t frameCount = 0;
+  uint32_t clockRises = 0;
+  void clearFrames() { frameCount = 0; _frame = nullptr; }
+
   FakeE2Transport() { reset(); }
 
   void reset() {
+    clearFrames();
+    clockRises = 0;
+    _deviceAddress = 0xFF; // Single-node fixtures accept any device address.
+    _dropPointers = _skipPointers = 0;
+    _stopFault = StopFault::NONE;
+    _ackRelease = nullptr;
+    _skipCustomPec = 0;
+    _changePending = false;
+    _dipRises = _hiddenStart = 0;
+    _dipFromUs = _dipUntilUs = NEVER;
     _masterSclReleased = true;
     _masterSdaReleased = true;
     _phase = Phase::IDLE;
@@ -49,6 +71,7 @@ public:
     _failNextWriteAddress = 0;
     _nackNextWriteData = false;
     _nackNextWritePec = false;
+    _nackPointer = false;
     _holdSclHighAfterWritePecAck = false;
     _pecAcked = false;
     _corruptWriteVerifyEnabled = false;
@@ -148,12 +171,42 @@ public:
     _sdaReleaseScheduled = true;
   }
   void setCorruptReadPec(bool corrupt) { _corruptReadPec = corrupt; }
-  void corruptNextCustomReadPec(uint8_t address) {
+  void corruptNextCustomReadPec(uint8_t address, uint8_t skip = 0) {
     _corruptNextCustomReadAddress = address;
+    _skipCustomPec = skip;
     _corruptNextCustomReadPec = true;
   }
 
+  void setDeviceAddress(uint8_t address) { _deviceAddress = address; }
+  uint8_t pointer() const { return _customPointer; }
+  void dropPointerFrames(uint8_t count, uint8_t skip = 0) {
+    _dropPointers = count;
+    _skipPointers = skip;
+  }
+  /// Somebody else holds the clock low for forUs, beginning afterUs after this clock rise. 1 is the next one.
+  void dipClock(uint8_t rise, uint32_t afterUs, uint32_t forUs) {
+    _dipRises = rise;
+    _dipAfterUs = afterUs;
+    _dipForUs = forUs;
+  }
+  /// The clock is low at the edge of this START, 1 is the next one. It falls just before the edge or rises just behind it.
+  void hideStart(uint8_t start, bool isLowBehind) {
+    _hiddenStart = start;
+    _isLowBehindStart = isLowBehind;
+  }
+  enum class StopFault { NONE, FIRST_HOLD, UNTIL_RISE, SDA_RISE, LAST_HOLD };
+  void holdClockAtStop(uint8_t control, StopFault fault) {
+    _stopControl = control;
+    _stopFault = fault;
+  }
+
   void setMemory(uint8_t address, uint8_t value) { _memory[address] = value; }
+  /// The probe changes this byte by itself after the next read of it.
+  void changeMemoryAfterRead(uint8_t address, uint8_t value) {
+    _changeAddress = address;
+    _changeValue = value;
+    _changePending = true;
+  }
   uint8_t memory(uint8_t address) const { return _memory[address]; }
   void setGroup(uint16_t group) { _group = group; }
   void setSubgroup(uint8_t subgroup) { _subgroup = subgroup; }
@@ -182,6 +235,7 @@ public:
 
   void nackNextWriteData() { _nackNextWriteData = true; }
   void nackNextWritePec() { _nackNextWritePec = true; }
+  void nackNextPointer() { _nackPointer = true; }
   void holdSclHighAfterNextWritePecAck() { _holdSclHighAfterWritePecAck = true; }
 
   void corruptReadPecAfterNextWrite(uint8_t address) {
@@ -263,13 +317,33 @@ private:
 
   void setSda(bool level) {
     const bool wasReleased = _masterSdaReleased;
+    const bool isHidden = _hiddenStart != 0U && _masterSclReleased && wasReleased && !level && --_hiddenStart == 0U;
+    if (isHidden) _holdSclLow = true;
     const bool sclHigh = readScl();
     _masterSdaReleased = level;
+    if (_ackRelease != nullptr) {
+      *_ackRelease = level && !sclHigh;
+      _ackRelease = nullptr;
+    }
 
     if (sclHigh && wasReleased && !level) {
+      _isBusFree = false;
       beginTransaction();
     } else if (sclHigh && !wasReleased && level) {
+      _isBusFree = true;
+      if (_frame != nullptr) _frame->stopUs = _elapsedUs;
+      if (_stopFault == StopFault::SDA_RISE && _control == _stopControl) {
+        _holdSclLow = true;
+        _stopFault = StopFault::NONE;
+      }
       _phase = Phase::IDLE;
+    }
+    if (isHidden && _isLowBehindStart) _dipUntilUs = _elapsedUs;  // ends with the next delay
+    if (isHidden && !_isLowBehindStart) _holdSclLow = false;
+    // The data edge came while the clock was low, so the probe saw no STOP.
+    if (level && _holdSclLow && _stopFault == StopFault::UNTIL_RISE) {
+      _holdSclLow = false;
+      _stopFault = StopFault::NONE;
     }
   }
 
@@ -287,14 +361,40 @@ private:
     if (_sdaStuckHigh) {
       return true;
     }
-    if (slaveDrivingPhase() && _masterSdaReleased) {
+    // The probe drives its ACK only after the last data bit, when the clock has fallen.
+    if (slaveDrivingPhase() && _masterSdaReleased && !_skipNextFalling) {
       return _slaveSda;
     }
     return _masterSdaReleased;
   }
 
   void delayUs(uint32_t us) {
+    // The holds of STOP are shorter than the idle time before START.
+    if (_hiddenStart == 1U && !_isLowBehindStart && us >= 100U && _isBusFree) _holdSclLow = true;
+    if (_dipFromUs - _elapsedUs <= us) {
+      const uint32_t before = _dipFromUs - _elapsedUs;
+      us -= before;
+      _elapsedUs = _dipFromUs;
+      _dipFromUs = NEVER;
+      const bool wasHigh = readScl();
+      _holdSclLow = true;
+      if (wasHigh) onSclFalling();
+    }
+    if (_dipFromUs == NEVER && _dipUntilUs - _elapsedUs <= us) {
+      us -= _dipUntilUs - _elapsedUs;
+      _elapsedUs = _dipUntilUs;
+      _dipUntilUs = NEVER;
+      _holdSclLow = false;
+      if (readScl()) onSclRising();
+    }
     _elapsedUs += us;
+    if (_phase == Phase::IDLE && readScl() && _control == _stopControl &&
+        (((_stopFault == StopFault::FIRST_HOLD || _stopFault == StopFault::UNTIL_RISE) &&
+          !_masterSdaReleased) ||
+         (_stopFault == StopFault::LAST_HOLD && _masterSdaReleased))) {
+      _holdSclLow = true;
+      if (_stopFault != StopFault::UNTIL_RISE) _stopFault = StopFault::NONE;
+    }
     if (_holdSclLow && _sclReleaseScheduled &&
         _elapsedUs >= _sclReleaseAtElapsedUs) {
       _holdSclLow = false;
@@ -311,6 +411,11 @@ private:
   }
 
   void beginTransaction() {
+    _frame = frameCount < FRAME_CAPACITY ? &frames[frameCount++] : nullptr;
+    if (_frame != nullptr) {
+      *_frame = Frame{};
+      _frame->startUs = _elapsedUs;
+    }
     _phase = Phase::WRITE_CONTROL;
     _bitCount = 0;
     _byte = 0;
@@ -326,6 +431,18 @@ private:
   }
 
   void onSclRising() {
+    ++clockRises;
+    if (_dipRises != 0U && --_dipRises == 0U) {
+      _dipFromUs = _elapsedUs + _dipAfterUs;
+      _dipUntilUs = _dipFromUs + _dipForUs;
+    }
+    if (_frame != nullptr) {
+      if (_phase == Phase::IDLE) {
+        if (!_masterSdaReleased) _frame->stopRiseUs = _elapsedUs;
+      } else {
+        ++_frame->clocks;
+      }
+    }
     if (_sdaStuckLow && _sdaReleaseAfterClockRises > 0U) {
       --_sdaReleaseAfterClockRises;
       if (_sdaReleaseAfterClockRises == 0U) {
@@ -355,13 +472,28 @@ private:
         _slaveSda = readBitFromByte(_responsePec);
         break;
       case Phase::IDLE:
+        break;
       case Phase::MASTER_ACK_DATA:
+        if (_frame != nullptr) {
+          _frame->dataAckClock = _frame->clocks;
+          _frame->dataAckHigh = readSda();
+          _ackRelease = &_frame->releasedAfterData;
+        }
+        break;
       case Phase::MASTER_ACK_PEC:
+        if (_frame != nullptr) {
+          _frame->pecAckClock = _frame->clocks;
+          _frame->pecAckHigh = readSda();
+          _ackRelease = &_frame->releasedAfterPec;
+        }
         break;
     }
   }
 
   void onSclFalling() {
+    if (_frame != nullptr && _phase == Phase::WRITE_CONTROL && _bitCount == 0) {
+      _frame->firstFallUs = _elapsedUs;
+    }
     if (_skipNextFalling) {
       _skipNextFalling = false;
       return;
@@ -427,6 +559,7 @@ private:
     switch (_phase) {
       case Phase::WRITE_CONTROL:
         _control = _byte;
+        if (_frame != nullptr) _frame->control = _control;
         ++_controlCounts[_control];
         _phase = Phase::ACK_CONTROL;
         _skipNextFalling = true;
@@ -443,6 +576,21 @@ private:
         break;
       case Phase::WRITE_PEC:
         _pec = _byte;
+        if (_frame != nullptr) {
+          _frame->address = _address;
+          _frame->data = _data;
+          _frame->pec = _pec;
+        }
+        // Corrupt the last outgoing PEC bit at the receiver. ACK still precedes
+        // checksum validation in applyWriteIfValid().
+        if (mainCommand() == 5 && _dropPointers != 0) {
+          if (_skipPointers != 0) {
+            --_skipPointers;
+          } else {
+            --_dropPointers;
+            _pec ^= 1U;
+          }
+        }
         _phase = Phase::ACK_PEC;
         _skipNextFalling = true;
         break;
@@ -454,7 +602,11 @@ private:
   }
 
   bool ackForCurrentPhase() {
-    if (!_devicePresent) {
+    if (!_devicePresent || (_deviceAddress != 0xFF && ((_control >> 1) & 7U) != _deviceAddress)) {
+      return false;
+    }
+    if (_phase == Phase::ACK_CONTROL && (_control & 0xF1U) == 0x50 && _nackPointer) {
+      _nackPointer = false;
       return false;
     }
     if (_phase == Phase::ACK_DATA &&
@@ -497,15 +649,23 @@ private:
     const uint8_t customReadAddress = _customPointer;
     _responseData = readValueForControl();
     _responsePec = static_cast<uint8_t>((_control + _responseData) & 0xFF);
-    const bool corruptCustomRead =
+    bool corruptCustomRead =
         _corruptNextCustomReadPec &&
         mainCommand() == EE871::cmd::MAIN_CUSTOM_PTR &&
         customReadAddress == _corruptNextCustomReadAddress;
+    if (corruptCustomRead && _skipCustomPec != 0) {
+      --_skipCustomPec;
+      corruptCustomRead = false;
+    }
     if (_corruptReadPec || corruptCustomRead) {
       _responsePec = static_cast<uint8_t>(_responsePec ^ 0x01);
     }
     if (corruptCustomRead) {
       _corruptNextCustomReadPec = false;
+    }
+    if (_frame != nullptr) {
+      _frame->data = _responseData;
+      _frame->pec = _responsePec;
     }
   }
 
@@ -534,6 +694,10 @@ private:
         return static_cast<uint8_t>(_mv4Latched >> 8);
       case EE871::cmd::MAIN_CUSTOM_PTR: {
         const uint8_t value = _memory[_customPointer];
+        if (_changePending && _customPointer == _changeAddress) {
+          _memory[_changeAddress] = _changeValue;
+          _changePending = false;
+        }
         ++_customPointer;
         return value;
       }
@@ -558,6 +722,8 @@ private:
     if (!_devicePresent) {
       return;
     }
+    // E2 v4.1 section 3.3.1: a direct write moves the pointer on, whatever becomes of its byte.
+    if (mainCommand() == EE871::cmd::MAIN_CUSTOM_WRITE) ++_customPointer;
     const uint8_t expected =
         static_cast<uint8_t>((_control + _address + _data) & 0xFF);
     if (_pec != expected) {
@@ -591,6 +757,21 @@ private:
            _phase == Phase::READ_PEC;
   }
 
+  Frame* _frame = nullptr;
+  bool* _ackRelease = nullptr;
+  uint8_t _deviceAddress = 0xFF;
+  uint8_t _dropPointers = 0;
+  uint8_t _skipPointers = 0;
+  uint8_t _skipCustomPec = 0;
+  uint8_t _changeAddress = 0;
+  uint8_t _changeValue = 0;
+  bool _changePending = false;
+  uint8_t _stopControl = 0;
+  static constexpr uint32_t NEVER = 0xFFFFFFFFU;
+  uint8_t _dipRises = 0, _hiddenStart = 0;
+  bool _isLowBehindStart = false, _isBusFree = true;
+  uint32_t _dipAfterUs = 0, _dipForUs = 0, _dipFromUs = NEVER, _dipUntilUs = NEVER;
+  StopFault _stopFault = StopFault::NONE;
   bool _masterSclReleased = true;
   bool _masterSdaReleased = true;
   Phase _phase = Phase::IDLE;
@@ -625,6 +806,7 @@ private:
   uint8_t _failNextWriteAddress = 0;
   bool _nackNextWriteData = false;
   bool _nackNextWritePec = false;
+  bool _nackPointer = false;
   bool _holdSclHighAfterWritePecAck = false;
   bool _pecAcked = false;
   bool _corruptWriteVerifyEnabled = false;

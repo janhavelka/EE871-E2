@@ -94,6 +94,7 @@ static constexpr bool isReadMainCommandSupported(uint8_t mainCommandNibble) {
 static constexpr uint16_t SENSOR_GROUP_ID = 0x0367;  ///< EE871 sensor group identifier.
 static constexpr uint8_t SENSOR_SUBGROUP_ID = 0x09;  ///< EE871 sensor subgroup identifier.
 static constexpr uint8_t AVAILABLE_MEAS_MASK = 0x08; ///< Available-measurements bit for CO2.
+static constexpr uint8_t AVAILABLE_MEAS_RESERVED_MASK = 0xF0; ///< Must be clear during identity checks.
 
 // ============================================================================
 // Status / Measurements
@@ -101,6 +102,7 @@ static constexpr uint8_t AVAILABLE_MEAS_MASK = 0x08; ///< Available-measurements
 
 static constexpr uint8_t STATUS_CO2_ERROR_BIT = 3;   ///< CO2 error bit index in the status byte.
 static constexpr uint8_t STATUS_CO2_ERROR_MASK = 0x08; ///< CO2 error bit mask in the status byte.
+static constexpr uint8_t STATUS_RESERVED_MASK = 0xF0; ///< Must be clear for checked samples.
 
 // ============================================================================
 // Custom Memory Map (0x00..0xFF)
@@ -111,13 +113,16 @@ static constexpr uint8_t CUSTOM_FW_VERSION_SUB = 0x01;  ///< Firmware sub versio
 static constexpr uint8_t CUSTOM_E2_SPEC_VERSION = 0x02; ///< Device E2 specification version address.
 static constexpr uint8_t CUSTOM_ADJUSTMENT_SUPPORT = 0x03; ///< Offset/gain support flags address.
 static constexpr uint8_t CUSTOM_ADJUSTMENT_POINT_SUPPORT = 0x04; ///< Adjustment-point support flags address.
+static constexpr uint8_t CUSTOM_GLOBAL_DATE_SUPPORT = 0x05; ///< Global adjustment date support.
+static constexpr uint8_t CUSTOM_CO2_DATE_SUPPORT = 0x06; ///< Per-quantity adjustment date support.
 
 static constexpr uint8_t CUSTOM_OPERATING_FUNCTIONS = 0x07;    ///< Feature-support flags address.
 static constexpr uint8_t CUSTOM_OPERATING_MODE_SUPPORT = 0x08; ///< Operating-mode support flags address.
 static constexpr uint8_t CUSTOM_SPECIAL_FEATURES = 0x09;       ///< Special-feature support flags address.
 
-static constexpr uint8_t ADJUSTMENT_CO2_MASK = 0x08; ///< CO2 support bit in 0x03 and 0x04.
-static constexpr uint8_t ADJUSTMENT_SUPPORT_RESERVED_MASK = 0xF0; ///< Reserved bits in 0x03 and 0x04.
+static constexpr uint8_t ADJUSTMENT_CO2_MASK = 0x08; ///< CO2 support bit in 0x03, 0x04 and 0x06.
+static constexpr uint8_t ADJUSTMENT_SUPPORT_RESERVED_MASK = 0xF0; ///< Reserved bits in 0x03, 0x04 and 0x06.
+static constexpr uint8_t GLOBAL_DATE_MASK = 0x01; ///< Only valid support bit in 0x05.
 static constexpr uint8_t OPERATING_FUNCTIONS_RESERVED_MASK = 0x08; ///< Reserved bits in 0x07.
 static constexpr uint8_t MODE_SUPPORT_RESERVED_MASK = 0xFC; ///< Reserved bits in 0x08.
 static constexpr uint8_t SPECIAL_FEATURES_RESERVED_MASK = 0xFE; ///< Reserved bits in 0x09.
@@ -130,6 +135,10 @@ static constexpr uint8_t CUSTOM_CO2_POINT_L_L = 0x5C;  ///< Lower CO2 calibratio
 static constexpr uint8_t CUSTOM_CO2_POINT_L_H = 0x5D;  ///< Lower CO2 calibration point high byte.
 static constexpr uint8_t CUSTOM_CO2_POINT_U_L = 0x5E;  ///< Upper CO2 calibration point low byte.
 static constexpr uint8_t CUSTOM_CO2_POINT_U_H = 0x5F;  ///< Upper CO2 calibration point high byte.
+
+static constexpr uint8_t CUSTOM_GLOBAL_ADJUSTMENT_DATE = 0x80; ///< Global year, month, day at 0x80..0x82.
+static constexpr uint8_t CUSTOM_CO2_ADJUSTMENT_DATE = 0x8C; ///< CO2 year, month, day at 0x8C..0x8E.
+static constexpr uint8_t ADJUSTMENT_DATE_LEN = 3; ///< Year, month and day.
 
 static constexpr uint8_t CUSTOM_SERIAL_START = 0xA0;    ///< First byte of 16-byte serial number.
 static constexpr uint8_t CUSTOM_SERIAL_LEN = 16;        ///< Serial number byte length.

@@ -17,7 +17,7 @@ enum class DriverState : uint8_t {
   UNINIT,    ///< begin() not called or end() called
   READY,     ///< Operational, consecutiveFailures == 0
   DEGRADED,  ///< 1 <= consecutiveFailures < offlineThreshold
-  OFFLINE    ///< Latched; ordinary operations fail fast without bus traffic. Only recover() restores READY.
+  OFFLINE    ///< consecutiveFailures >= offlineThreshold or recover() failed, until a transfer works. Only a label: every call still goes to the bus
 };
 
 /// Existing operation paths supported by the pure requested-delay calculator.
@@ -26,7 +26,7 @@ enum class OperationKind : uint8_t {
   CONTROL_READ,        ///< readControlByte(target): target is the supported main-command nibble.
   CO2_PAIR_READ,       ///< readCo2Fast()/readCo2Average(), including per-byte eligible retries.
   CUSTOM_POINTER,      ///< setCustomPointer(target), with ordinary STOP allowance.
-  CUSTOM_READ,         ///< customRead(target, buffer, count); no crossing address 0xFF.
+  CUSTOM_READ,         ///< Two passes over the requested block. No crossing address 0xFF.
   CUSTOM_WRITE,        ///< customWrite(target, value); C6/C7 include companion read and interval pair.
   INTERVAL_WRITE,      ///< writeMeasurementInterval(): two frames, one quiet wait, pair readback.
   CO2_ADJUSTMENT_READ, ///< readCo2Offset()/readCo2Gain(), including on-demand support read.
@@ -39,7 +39,7 @@ enum class OperationKind : uint8_t {
   RECOVER,            ///< recover(): reset, identity and capability loads.
   BUS_RESET,          ///< busReset(): nine releases plus STOP, allowing pending flash.
   PERSISTENT_RESYNC,   ///< resyncPersistentConfig(): all 256 pending targets and supported branches.
-  CO2_CHECKED_SAMPLE   ///< Checked fast/average sample, including optional error-code read.
+  CO2_CHECKED_SAMPLE,  ///< Checked fast/average sample, including optional error-code read.
 };
 
 /// Sum of maximum requested protocol waits/delays under the configured callback contract.
@@ -78,7 +78,7 @@ enum class PersistentOperation : uint8_t {
   OPERATING_MODE,       ///< writeOperatingMode() targets 0xD8.
   AUTO_ADJUST,          ///< startAutoAdjust() requests calibration. Completion is separate.
   CO2_OFFSET,           ///< writeCo2Offset() targets the signed offset at 0x58/0x59.
-  CO2_GAIN              ///< writeCo2Gain() targets the raw gain at 0x5A/0x5B.
+  CO2_GAIN,             ///< writeCo2Gain() targets the raw gain at 0x5A/0x5B.
 };
 
 /// Aggregate evidence about the requested register bytes, not physical outcomes.
@@ -94,8 +94,8 @@ enum class PersistentEffect : uint8_t {
 /// Masks are relative to startAddress; only bits below length are meaningful.
 /// Possible effects include acknowledged and matched bytes. A sampled PEC ACK
 /// survives a later clock-low/STOP error; a definite PEC NACK proves no effect
-/// for that byte even if cleanup fails. Observations require a complete successful
-/// read frame (PEC and STOP included). result preserves the original code/detail.
+/// for that byte even if cleanup fails. Observations require matching bytes in
+/// both read passes, including PEC and STOP. result preserves the original code/detail.
 /// VERIFIED certifies only bytes read: C0 does not establish active-address timing,
 /// and D9 does not establish that calibration ran or completed successfully.
 ///
@@ -113,7 +113,7 @@ struct PersistentOperationResult {
   uint8_t requested[CAPACITY] = {}; ///< Requested bytes, valid only under requestedValidMask.
   uint8_t observed[CAPACITY] = {}; ///< Readback bytes, valid only under observedValidMask.
   uint16_t requestedValidMask = 0; ///< Raw interval complement becomes valid after its read.
-  uint16_t attemptedMask = 0; ///< Direct write procedure attempted; includes START failure, excludes local/OFFLINE rejection.
+  uint16_t attemptedMask = 0; ///< Direct write procedure attempted; includes START failure, excludes local rejection.
   uint16_t possibleEffectMask = 0; ///< PEC started without a definite final PEC NACK.
   uint16_t acknowledgedMask = 0; ///< Final PEC ACK was actually sampled.
   uint16_t observedValidMask = 0; ///< Successfully validated readback bytes.
@@ -146,7 +146,7 @@ struct Co2ReadResult {
   bool ppmValid = false;    ///< Complete checked procedure succeeded with clear CO2 status.
   uint8_t statusByte = 0;   ///< Raw status byte; meaningful only when statusValid.
   bool statusValid = false; ///< Status transfer succeeded, including PEC and STOP.
-  bool co2Error = false;    ///< Status bit3; meaningful only when statusValid.
+  bool co2Error = false;    ///< Bit 3 only for a transferred status with clear reserved bits.
   uint8_t errorCode = 0;    ///< Raw 0xC1 code, including unknown codes; use only when errorCodeValid.
   bool errorCodeValid = false; ///< Supported error-detail read succeeded.
   bool valueReadAttempted = false; ///< Requested raw MV3/MV4 API was invoked.
@@ -179,6 +179,7 @@ struct SettingsSnapshot {
   bool persistentConfigDirty = false; ///< True when persistent config may be partially applied.
   Status persistentConfigDirtyError = Status::Ok(); ///< First error that marked persistent config dirty.
   ReadRetryDiagnostics readRetry; ///< Cached diagnostics; no bus access.
+  bool capabilitiesKnown = false; ///< False: the three feature bytes above say nothing, see capabilitiesKnown().
 };
 
 /// @brief Transport-agnostic EE871 CO2 sensor driver for the E2 bus.
@@ -210,11 +211,54 @@ struct SettingsSnapshot {
 /// A 16-bit read stops after a failed low-byte frame; a retried high byte does
 /// not re-read the low byte or disturb its sensor-side latch.
 ///
+/// Before START the driver waits at least 100 us with SCL released. START and
+/// STOP check SCL immediately before and after the edge of SDA, each received
+/// bit checks it at its sample. A low clock returns BUS_STUCK unless a prior
+/// transfer failure takes precedence. Shorter pulses between two looks are not
+/// seen, the checksum finds most of what they do.
+/// All customRead() calls and internal custom readbacks require two matching
+/// passes. This doubles the pointer and data frames for a successful read.
+/// Not found: two lost pointer updates in one call with equal bytes at both
+/// wrong places.
+///
+/// Two registers change without a write: the error code 0xC1 and, while the
+/// auto adjustment runs, its state 0xD9. When it ends, the probe can also have
+/// changed the adjustment values, points and dates. A change between the two
+/// passes returns E2_ERROR "Custom read not confirmed". That is no bus fault
+/// and no health failure: read again. A checked sample that finds such a
+/// change in 0xC1 still returns CO2_SENSOR_ERROR.
+///
 /// Ordinary read outputs are valid only when the returned Status is OK. Checked
 /// sample results instead retain per-step evidence with explicit validity flags.
-/// Raw byte and
-/// buffer reads may change their outputs before a later PEC, STOP, or transfer
-/// failure; methods that preserve outputs on failure document that separately.
+/// Single values and buffers change only on success. A block read needs 256
+/// bytes of stack for this.
+///
+/// Every bus call blocks. operationTimingBound() gives the longest time, the
+/// protocol guide the normal time: 6 ms per status byte, 19 ms per checked
+/// sample, 29 ms per custom byte, 187 ms per stored byte.
+///
+/// Every call below stores in the flash of the probe and keeps its effect
+/// without power. No document names a number of write cycles, so compare first
+/// and write only what differs. Nothing but another write undoes them:
+///
+/// | Call | Bytes | Accepted values |
+/// | --- | --- | --- |
+/// | writeMeasurementInterval() | 2 | 150..36000 |
+/// | writeCo2IntervalFactor() | 1 | all, their meaning is not documented |
+/// | writeCo2Filter() | 1 | all, their meaning is not documented |
+/// | writeOperatingMode() | 1 | 0..3, each bit only if supported |
+/// | writeCo2Offset(), writeCo2Gain() | 2 | all. They change every later CO2 value |
+/// | writePartName() | 16 | all |
+/// | writeBusAddress() | 1 | 0..7, nobody else may answer there |
+/// | startAutoAdjust() | 1 | Nothing stops it. It overwrites the adjustment |
+/// | customWrite() | 1 or 2 | No check of the meaning except at 0xC6 and 0xC7 |
+///
+/// After a change of interval, factor, filter, mode, offset or gain wait one
+/// measuring interval before you use a CO2 value: until then the probe shows
+/// the value that it measured before. The average MV4 covers 11 measurements,
+/// so it can contain older ones for 11 intervals. After a flash write the probe can hold
+/// the clock for up to 150 ms, after the interval for 300 ms. A begin() of a
+/// new session in this time can end with TIMEOUT. recover() waits for it.
 class EE871 {
 public:
   /// @brief Construct an uninitialized driver instance.
@@ -238,6 +282,8 @@ public:
   /// Unknown capabilities/state reserve every supported branch; early rejection
   /// and failed transfers consume no more than the returned budget. Full byte
   /// deadlines include nominal phases, and failure cleanup includes STOP.
+  /// START reserves max(startHoldUs, 100 us) before the DATA edge. Custom
+  /// blocks include two pointer frames and two reads per byte.
   ///
   /// CONTROL_READ classifies retries from the actual main command. CUSTOM_WRITE
   /// also covers typed address/mode/factor/filter writes at their register address;
@@ -273,11 +319,12 @@ public:
   ///
   /// begin() validates timing and callbacks, normalizes configuration, verifies
   /// the EE871 group/subgroup and CO2 capability, and atomically caches valid
-  /// feature flags from 0x07..0x09. Reserved feature bits return NOT_SUPPORTED;
-  /// identity, capability, or transfer failures retain their precise status.
+  /// feature flags from two matching reads of 0x07..0x09. Reserved availability
+  /// or feature bits return NOT_SUPPORTED. Other low availability bits are allowed.
+  /// Identity, capability and transfer failures retain their precise status.
   /// Failed initialization from UNINIT leaves an empty feature cache; calling
   /// begin() on an active session returns ALREADY_INITIALIZED without changes.
-  /// Adjustment support at 0x03/0x04 is checked by the typed calibration APIs.
+  /// Typed adjustment APIs check support at 0x03..0x06 on demand.
   /// Neither successful nor failed initialization clears persistent dirty state.
   /// The driver does not configure GPIO, pins, pull-ups, tasks, locks, or
   /// framework handles.
@@ -307,21 +354,33 @@ public:
   /// Check if device is present on the bus.
   ///
   /// probe() validates the group, subgroup, and CO2 capability through raw
-  /// diagnostic transfers. It does not update health counters or driver state.
+  /// diagnostic transfers. Availability requires bit 3 and clear bits 4..7.
+  /// This leaves the cache, health counters and driver state unchanged.
   /// @return Status::Ok() if a compatible EE871 responds, error otherwise.
   Status probe();
 
   /// Attempt to recover from DEGRADED/OFFLINE state.
   ///
   /// Recovery performs a bounded raw bus reset, complete raw identity check,
-  /// and atomic feature-cache refresh with reserved-bit validation, then
-  /// commits that attempt to health once. A failed recovery clears all cached
-  /// capabilities and latches OFFLINE
-  /// even from READY/DEGRADED; only a fully compatible response restores READY.
+  /// and two matching feature reads. Availability and feature reserved bits
+  /// must be clear. A failure increments both failure counters once up to
+  /// saturation, calls invalidateDeviceState() and sets OFFLINE regardless
+  /// of threshold. Success clears the streak and restores READY.
   /// Recovery preserves persistent dirty diagnostics and pending readback
   /// targets; responsive transport does not verify uncertain writes.
   /// @return Status::Ok() if a compatible device is responsive, error otherwise.
   Status recover();
+
+  /// Forget what the probe supports, for example after it was changed or had
+  /// no supply. Sends nothing. Until recover() succeeds, typed calls that need
+  /// a feature flag return STATE_UNKNOWN before traffic. CO2 values, status
+  /// and raw access go on.
+  /// @return Ok, or NOT_INITIALIZED.
+  Status invalidateDeviceState();
+
+  /// @return false before begin(), after invalidateDeviceState() and after a
+  /// failed recover(). Then has*() is false for every feature.
+  bool capabilitiesKnown() const { return _capabilitiesKnown; }
 
   /// Re-read persistent configuration and clear dirty diagnostics when coherent.
   ///
@@ -331,19 +390,22 @@ public:
   /// in an uncertain write. Pending bus-address (0xC0), mode (0xD8), and
   /// auto-adjust status (0xD9) values receive their domain checks. Pending
   /// calibration or part-name targets require their advertised support.
+  /// Pending 0xCB requires hasSpecificInterval(). Pending global and CO2
+  /// dates require valid support at 0x05 and 0x06 respectively. Each affected
+  /// date group gets one support check. Missing or malformed support returns
+  /// NOT_SUPPORTED and retains the first dirty error and all pending targets.
   /// An uncertain auto-adjust request requires idle status before calibration
   /// readback and again when its pending target is visited; running returns BUSY.
   /// This cannot prove the requested values were applied or that an uncertain
   /// calibration request ran or succeeded; compare with an application-owned
   /// baseline. Dirty state clears only after the entire readback succeeds.
-  /// Pending targets add at most 256 pointer/read pairs, up to four support
-  /// byte 0x04 pointer/read pairs, and an initial auto-adjust status pair.
+  /// Pending targets add up to 256 confirmed byte reads, four point support
+  /// checks, two date support checks and an initial auto-adjust status check.
   /// Allow a maintenance-time budget using the configured frame bounds.
   ///
   /// This API touches the E2 bus, is blocking within configured timing/write
   /// delay bounds, is not ISR-safe, and uses tracked operations that can update
   /// health on transfer failure.
-  /// While OFFLINE, returns the latched failure immediately; call recover() first.
   /// @return Status::Ok() when persistent fields can be read and validated.
   Status resyncPersistentConfig();
 
@@ -403,7 +465,15 @@ public:
   /// @return Last tracked failure status.
   Status lastError() const { return _lastError; }
 
-  /// Consecutive failures since last success.
+  /// What the STOP returned after the last transfer that had already failed.
+  /// The call itself returns the first error. An error here means that the
+  /// frame was not closed, so call recover(). Includes transfers of probe()
+  /// and recover(), which are not counted one by one, and of a failed begin().
+  /// @return Status::Ok() if the STOP was good or no transfer failed yet.
+  Status lastCleanupError() const { return _lastCleanupError; }
+
+  /// Consecutive failures since last success, saturated at 255. A failed
+  /// recovery counts once even when it sets OFFLINE below the threshold.
   /// @return Current consecutive tracked failure count.
   uint8_t consecutiveFailures() const { return _consecutiveFailures; }
 
@@ -419,7 +489,8 @@ public:
   /// @return Retry diagnostics snapshot; no bus access.
   ReadRetryDiagnostics readRetryDiagnostics() const { return _readRetry; }
 
-  /// Consecutive failures required before OFFLINE.
+  /// Consecutive ordinary transfer failures that set OFFLINE.
+  /// Failed recovery sets OFFLINE independently of this threshold.
   /// @return Normalized threshold currently in use.
   uint8_t offlineThreshold() const { return _config.offlineThreshold; }
 
@@ -453,9 +524,10 @@ public:
   // =========================================================================
 
   /// Read a control-byte addressed value.
-  /// Output may change on failure and must only be used after success.
+  /// MAIN_CUSTOM_PTR reads the current pointer once and advances it. The
+  /// selected address is unproven. Use customRead() for two matching passes.
   /// @param mainCommandNibble EE871-supported main-command nibble.
-  /// @param[out] data Returned data byte.
+  /// @param[out] data Returned data byte; unchanged on failure.
   /// @return Status::Ok() on success; NOT_SUPPORTED for EE871-unsupported
   /// measurement commands. Only MV3/MV4/status control-byte NACKs are eligible
   /// for the explicitly configured read retries; defaults perform one attempt.
@@ -473,32 +545,34 @@ public:
 
   /// Set internal custom pointer using command 0x50.
   ///
-  /// This is a volatile pointer update, not a flash write; no write delay is
-  /// applied and its STOP uses the ordinary bitTimeoutUs budget.
+  /// This volatile update uses the ordinary STOP timeout and no flash delay.
+  /// The ACK precedes checksum validation. Success cannot prove the address.
   /// @param address Custom-memory address, 0x00..0xFF; the transmitted high byte is zero.
   /// @return Status::Ok() after acknowledged pointer write and successful STOP;
   /// OUT_OF_RANGE for an address above 0xFF, before bus traffic.
   Status setCustomPointer(uint16_t address);
 
-  /// Read one custom-memory byte.
-  /// Raw access does not validate register support or value semantics; output
-  /// may change on failure and must only be used after success.
+  /// Read one custom-memory byte twice, selecting its address each time.
+  /// Raw access does not validate register support or value semantics.
   /// @param address Custom-memory address.
-  /// @param[out] data Returned byte.
-  /// @return Status::Ok() when pointer write and data read succeed.
+  /// @param[out] data Returned byte; unchanged on failure.
+  /// @return OK for matching passes. See the block overload for E2_ERROR detail.
   Status customRead(uint8_t address, uint8_t& data);
 
   /// Read a custom-memory block using pointer auto-increment.
-  /// Raw access does not validate register support or value semantics. The
-  /// buffer can be partially updated on failure; discard it unless all reads succeed.
+  /// Each pass sets the starting address then reads len bytes. The first
+  /// difference returns E2_ERROR ("Custom read not confirmed") with detail
+  /// (differing address << 8) | second value. There is no third pass or
+  /// additional health event for disagreement.
+  /// Raw access does not validate register support or value semantics.
   /// @param address First custom-memory address.
-  /// @param[out] buf Destination buffer; must be non-null when len > 0.
+  /// @param[out] buf Destination buffer, must be non-null; unchanged on failure.
   /// @param len Number of bytes to read; zero is rejected as INVALID_PARAM.
   /// @return Status::Ok() when all bytes are read, INVALID_PARAM for invalid
   /// buffer/zero length, or OUT_OF_RANGE if the read extends beyond 0xFF.
   Status customRead(uint8_t address, uint8_t* buf, size_t len);
 
-  /// Write one custom-memory byte with command 0x10 and verify by readback.
+  /// Write one custom-memory byte with command 0x10 and verify by two matching reads.
   ///
   /// Addresses 0xC6 and 0xC7 are special: the driver reads the companion byte,
   /// assembles the complete interval, and routes the operation through
@@ -514,7 +588,7 @@ public:
   /// capability, or transport status.
   Status customWrite(uint8_t address, uint8_t value);
 
-  /// Write global measurement interval (0xC6/0xC7) and verify.
+  /// Write global measurement interval (0xC6/0xC7) and verify the pair in two passes.
   /// @param intervalDeciSeconds Interval in 0.1 s units, from 150 through
   /// 36000 (15 through 3600 seconds).
   /// @return Status::Ok() when both interval bytes verify. Uncertain first-byte
@@ -531,14 +605,14 @@ public:
   // =========================================================================
 
   /// Read EE871 sensor group identifier.
-  /// @param[out] group Expected value is cmd::SENSOR_GROUP_ID.
-  /// @return Status::Ok() when both group bytes are read.
+  /// @param[out] group cmd::SENSOR_GROUP_ID.
+  /// @return NOT_SUPPORTED with the value in detail if it is another one.
   Status readGroup(uint16_t& group);
   /// Read EE871 sensor subgroup identifier.
   /// @param[out] subgroup Expected value is cmd::SENSOR_SUBGROUP_ID.
   /// @return Status::Ok() when the subgroup byte is read.
   Status readSubgroup(uint8_t& subgroup);
-  /// Read the available-measurements bitfield.
+  /// Read the raw available-measurements bitfield without identity validation.
   /// @param[out] bits Measurement availability flags.
   /// @return Status::Ok() when the bitfield is read.
   Status readAvailableMeasurements(uint8_t& bits);
@@ -590,9 +664,8 @@ public:
   // Feature Support Queries (use validated cache from begin()/recover())
   // =========================================================================
   //
-  // A false result means "not present in the current cache." Before successful
-  // begin() or after failed recover(), false does not prove the physical device
-  // lacks that feature. Raw feature reads do not refresh this cache.
+  // While capabilitiesKnown() is false, false says nothing about the probe.
+  // Raw feature reads do not refresh this cache.
 
   /// Check if serial number is readable.
   /// @return true when cached feature flags advertise serial number support.
@@ -639,13 +712,13 @@ public:
   // =========================================================================
 
   /// Read 16-byte serial number (0xA0-0xAF).
-  /// The buffer may be partially updated on failure; use it only after success.
+  /// The buffer is unchanged on failure.
   /// @param[out] buf Buffer of at least cmd::CUSTOM_SERIAL_LEN bytes; not NUL-terminated by the driver.
   /// @return Status::Ok() when all 16 bytes are read, INVALID_PARAM for null buffer.
   Status readSerialNumber(uint8_t* buf);
 
   /// Read 16-byte part name (0xB0-0xBF).
-  /// The buffer may be partially updated on failure; use it only after success.
+  /// The buffer is unchanged on failure.
   /// @param[out] buf Buffer of at least cmd::CUSTOM_PART_NAME_LEN bytes; not NUL-terminated by the driver.
   /// @return Status::Ok() when all 16 bytes are read, INVALID_PARAM for null buffer.
   Status readPartName(uint8_t* buf);
@@ -668,12 +741,19 @@ public:
   Status readBusAddress(uint8_t& address);
 
   /// Write bus address (0xC0).
-  /// This updates persistent sensor configuration and does not retarget the
-  /// current driver session. Do not assume when the device activates the new
-  /// address; a failed verification may require explicit retargeting and resync.
+  /// Reads 0xC0 first and then asks the new address. If anybody answers
+  /// there, nothing is written. A probe can refuse to answer while it measures
+  /// (E2 v4.1, 2.4.1.4) and is then overlooked, so change an address only when
+  /// you know which probes share the bus. The session keeps the old address, and no
+  /// document says when the probe takes the new one. So afterwards look for it
+  /// at both addresses, and if it answers at the new one call end() and
+  /// begin() with it. If the probe takes the new address at once, the readback
+  /// fails with NACK and the byte stays dirty until resyncPersistentConfig()
+  /// at the new address. customWrite(0xC0, value) writes without these checks.
   /// @param address New address (0-7)
   /// @return OUT_OF_RANGE before capability checks or bus traffic if address
-  /// is greater than 7; otherwise a capability or write/readback status.
+  /// is greater than 7, ADDRESS_IN_USE with the address in detail if somebody
+  /// answers there; otherwise a capability or write/readback status.
   Status writeBusAddress(uint8_t address);
 
   // =========================================================================
@@ -686,13 +766,15 @@ public:
   /// @return Status::Ok() when both bytes are read.
   Status readMeasurementInterval(uint16_t& intervalDeciSeconds);
 
-  /// Read CO2-specific interval factor (0xCB)
-  /// Positive = multiplier, Negative = divider
+  /// Read CO2-specific interval factor (0xCB). Positive multiplies, negative divides.
+  /// Requires hasSpecificInterval(). Otherwise returns NOT_SUPPORTED before
+  /// traffic. Use customRead(0xCB, raw) to inspect the byte without interpretation.
   /// @param[out] factor Signed interval factor; unchanged on failure.
   /// @return Status::Ok() when the byte is read.
   Status readCo2IntervalFactor(int8_t& factor);
 
   /// Write CO2-specific interval factor (0xCB).
+  /// Requires hasSpecificInterval() and verifies the stored byte in two passes.
   /// @param factor Signed interval factor.
   /// @return Status::Ok() when the byte verifies. This is a persistent single-byte write.
   Status writeCo2IntervalFactor(int8_t factor);
@@ -759,16 +841,16 @@ public:
   // =========================================================================
 
   /// Read CO2 offset (signed, ppm).
-  /// Every call first reads support byte 0x03 with a pointer update and one
-  /// byte read. Missing CO2 bit3 or nonzero reserved high bits return
+  /// First confirm support byte 0x03 in two passes.
+  /// Missing CO2 bit3 or nonzero reserved high bits return
   /// NOT_SUPPORTED; support-read transfer failures retain their precise status.
   /// @param[out] offset Signed offset in ppm; unchanged on failure.
   /// @return Status::Ok() when both bytes are read.
   Status readCo2Offset(int16_t& offset);
 
   /// Write CO2 offset (signed, ppm).
-  /// Maintenance operation. Every call first reads support byte 0x03 with a
-  /// pointer update and one byte read; unsupported or malformed flags return
+  /// Maintenance operation. Confirm support byte 0x03 in two passes.
+  /// Unsupported or malformed flags return
   /// NOT_SUPPORTED before any persistent write. Transfer errors are preserved.
   /// @param offset Signed offset in ppm.
   /// @return Status::Ok() when both bytes verify. Uncertain low-byte completion
@@ -776,16 +858,16 @@ public:
   Status writeCo2Offset(int16_t offset);
 
   /// Read CO2 gain (gain = value / 32768).
-  /// Every call first reads support byte 0x03 with a pointer update and one
-  /// byte read. Missing CO2 bit3 or nonzero reserved high bits return
+  /// First confirm support byte 0x03 in two passes.
+  /// Missing CO2 bit3 or nonzero reserved high bits return
   /// NOT_SUPPORTED; support-read transfer failures retain their precise status.
   /// @param[out] gain Raw gain value; unchanged on failure.
   /// @return Status::Ok() when both bytes are read.
   Status readCo2Gain(uint16_t& gain);
 
   /// Write CO2 gain (gain = value / 32768).
-  /// Maintenance operation. Every call first reads support byte 0x03 with a
-  /// pointer update and one byte read; unsupported or malformed flags return
+  /// Maintenance operation. Confirm support byte 0x03 in two passes.
+  /// Unsupported or malformed flags return
   /// NOT_SUPPORTED before any persistent write. Transfer errors are preserved.
   /// @param gain Raw gain value.
   /// @return Status::Ok() when both bytes verify. Uncertain low-byte completion
@@ -793,8 +875,8 @@ public:
   Status writeCo2Gain(uint16_t gain);
 
   /// Read last calibration points.
-  /// Every call first reads support byte 0x04 with a pointer update and one
-  /// byte read. Missing CO2 bit3 or nonzero reserved high bits return
+  /// First confirm support byte 0x04 in two passes.
+  /// Missing CO2 bit3 or nonzero reserved high bits return
   /// NOT_SUPPORTED; support-read transfer failures retain their precise status.
   /// @param[out] lower Lower calibration point in ppm; unchanged on failure.
   /// @param[out] upper Upper calibration point in ppm; unchanged on failure.
@@ -805,7 +887,7 @@ public:
   // Status / Measurements
   // =========================================================================
 
-  /// Read status byte.
+  /// Read the raw status byte, including any reserved bits.
   ///
   /// This operation can trigger a measurement and reset its interval counter
   /// when the global interval is >15 s and the prior value is >10 s old
@@ -854,7 +936,10 @@ public:
   ///
   /// Reads the raw value low byte then high byte through readCo2Fast(), followed
   /// by readStatus(). A failed value read short-circuits without reading status.
-  /// When status bit3 is set and hasErrorCode() is true, reads error detail via
+  /// Reserved status bits 4..7 return OUT_OF_RANGE with the raw byte in detail.
+  /// statusValid and valueValid stay true. ppmValid and co2Error stay false.
+  /// No error code is read and no transport failure is added in this case.
+  /// With clear reserved bits, bit3 and hasErrorCode() trigger a detail read via
   /// readErrorCode(); unknown codes remain visible and are still sensor errors.
   /// The status read can trigger the next measurement and reset its interval
   /// counter only when the global interval is >15 s and the previous value is
@@ -867,11 +952,13 @@ public:
   /// error alone is independent of transport health. Blocking, task-context
   /// only; externally serialize access as for all other E2 operations.
   /// @param[out] out Replaced with per-step evidence, including on failure.
-  /// @return Exact first failing transfer/precondition Status, or
+  /// @return Exact first failing transfer/precondition Status, OUT_OF_RANGE,
   /// CO2_SENSOR_ERROR for status bit3 after successful requested transfers
   /// (detail is the error code when valid, otherwise the status byte), or OK
-  /// with ppmValid true. Error-detail failure takes return precedence while
-  /// out.co2Error retains the sensor failure separately.
+  /// with ppmValid true. A failed transfer of the error detail takes return
+  /// precedence while out.co2Error retains the sensor failure separately. An
+  /// error code that changed between its two passes does not: then
+  /// errorCodeValid is false and errorCodeReadStatus says E2_ERROR.
   Status readCo2FastSample(Co2ReadResult& out);
 
   /// Read a checked averaged MV4 sample, explicitly including sensor status.
@@ -880,8 +967,9 @@ public:
   /// conditional status-trigger side effect, validity limits and error/health
   /// semantics as readCo2FastSample(). A clean result accepts the full uint16_t
   /// word range; product-specific range checks belong to the caller.
+  /// Reserved status bits return OUT_OF_RANGE with raw status and value retained.
   /// @param[out] out Replaced with per-step evidence, including on failure.
-  /// @return Exact first failing transfer/precondition Status, CO2_SENSOR_ERROR,
+  /// @return First failure, OUT_OF_RANGE for invalid status, CO2_SENSOR_ERROR,
   /// or OK with ppmValid true. See readCo2FastSample() for detail semantics.
   Status readCo2AverageSample(Co2ReadResult& out);
 
@@ -893,7 +981,7 @@ public:
   ///
   /// Use after timeout/stuck bus conditions. This touches E2 lines, is blocking
   /// within configured timing bounds, and is not ISR-safe.
-  /// Health-neutral; does not clear a latched OFFLINE state.
+  /// Health-neutral; does not change state().
   /// @return Ok if bus lines are free after reset.
   Status busReset();
 
@@ -926,6 +1014,9 @@ private:
   Status _customWriteDirect(uint8_t address, uint8_t value);
   Status _writeMeasurementInterval(uint16_t intervalDeciSeconds);
   Status _writeCo2AdjustmentPair(uint8_t lowAddress, uint16_t value);
+  Status _requireDateSupport(uint8_t start);
+  enum class CustomReadMode : uint8_t { TRACKED, RAW, READBACK };
+  Status _readCustomConfirmed(uint8_t address, uint8_t* data, size_t length, CustomReadMode mode);
   Status _readPersistentBack(uint8_t address, uint8_t* data, uint8_t length);
   void _beginPersistentOperation(PersistentOperation operation, uint8_t address,
                                   const uint8_t* requested, uint8_t length);
@@ -937,7 +1028,8 @@ private:
                               uint8_t& operatingModeSupport,
                               uint8_t& specialFeatures);
   Status _recoverTracked();
-  Status _offlineStatus() const;
+  Status _missingFeature(const char* text, int32_t detail = 0) const;
+  Status _requireFreeAddress(uint8_t address);
 
   // =========================================================================
   // Health Management
@@ -948,6 +1040,7 @@ private:
   Status _updateHealth(const Status& st);
 
   void _resetStoppedState();
+  Status _stopAfterFailedBegin(const Status& st);
   void _markPersistentConfigDirty(const Status& st, uint8_t address, uint8_t length);
   void _clearPersistentConfigDirty();
 
@@ -964,11 +1057,13 @@ private:
   uint8_t _operatingFunctions = 0;   ///< Cached 0x07
   uint8_t _operatingModeSupport = 0; ///< Cached 0x08
   uint8_t _specialFeatures = 0;      ///< Cached 0x09
+  bool _capabilitiesKnown = false;
 
   // Health counters
   uint32_t _lastOkMs = 0;
   uint32_t _lastErrorMs = 0;
   Status _lastError = Status::Ok();
+  Status _lastCleanupError = Status::Ok();
   uint8_t _consecutiveFailures = 0;
   uint32_t _totalFailures = 0;
   uint32_t _totalSuccess = 0;

@@ -15,7 +15,7 @@ enum class Err : uint8_t {
   OK = 0,                    ///< Operation successful
   NOT_INITIALIZED,           ///< begin() not called
   INVALID_CONFIG,            ///< Invalid configuration parameter
-  E2_ERROR,                  ///< Write readback mismatch or fallback E2 failure; inspect msg/detail
+  E2_ERROR,                  ///< Custom read disagreement, write readback mismatch or fallback E2 failure.
   TIMEOUT,                   ///< Byte deadline or clock-stretch timeout; inspect msg/detail
   INVALID_PARAM,             ///< Invalid parameter value
   DEVICE_NOT_FOUND,          ///< Reserved for compatibility; not returned by the current driver
@@ -25,9 +25,11 @@ enum class Err : uint8_t {
   IN_PROGRESS,               ///< Reserved for future asynchronous operations; not returned by the current driver
   BUS_STUCK,                 ///< Bus line cannot reach a commanded/idle level
   ALREADY_INITIALIZED,       ///< begin() called without end()
-  OUT_OF_RANGE,              ///< Value out of valid range
+  OUT_OF_RANGE,              ///< Value outside the valid range or reserved bits in checked status.
   NOT_SUPPORTED,             ///< Unsupported identity/feature, missing capability, or malformed support flags
-  CO2_SENSOR_ERROR           ///< Checked sample has status bit3 set; inspect its sensor/error-code evidence
+  CO2_SENSOR_ERROR,          ///< Checked sample has status bit3 set; inspect its sensor/error-code evidence
+  STATE_UNKNOWN,             ///< The driver does not know what the probe supports. Call recover()
+  ADDRESS_IN_USE             ///< writeBusAddress(): a device already answers at the new address, nothing was written
 };
 
 /// @brief Status structure returned by all fallible operations.

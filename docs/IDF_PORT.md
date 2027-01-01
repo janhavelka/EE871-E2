@@ -124,6 +124,14 @@ stretch limit, a 35 ms byte deadline, 150/300 ms custom/interval write waits,
 and the default 350 ms flash STOP/reset allowance. Ordinary reads and volatile
 pointer writes keep the ordinary STOP limit. `readNackRetries` remains zero.
 
+A call blocks its task for the whole time. At the default clock a checked sample
+needs about 19 ms, or 48 ms when the probe reports an error and the error code
+is read too. Custom memory is read twice: 1 byte needs about 29 ms, 16 bytes
+217 ms, the whole memory 3.2 s. A write of one byte needs about 187 ms, the
+interval 358 ms, the part name 3 s. Clock stretching and GPIO time come on top.
+The bit timing is a busy wait, so a long read holds its core. See the
+[time per call](EE871_E2_Protocol_and_Register_Map.md#36-time-per-call).
+
 Only post-write quiet waits use the optional millisecond/yield callbacks.
 The default 10 ms slices preserve the configured requested total; valid slice
 sizes are 1..50 ms. Delay precedes yield, including the final partial slice;
@@ -136,8 +144,8 @@ elapsed time; no hardware scheduler or watchdog improvement is established.
 The CLI calls `device.tick(nowMs())` using `esp_timer_get_time()` and yields
 between command-loop iterations with `vTaskDelay()`. It does not implement a
 production sampling or automatic recovery policy. The application owns
-warm-up, freshness, status-read side effects and explicit recovery. OFFLINE
-remains latched until full identity/capability recovery succeeds.
+warm-up, freshness, status-read side effects and explicit recovery. OFFLINE is
+a label and refuses no call. A good transfer returns to READY.
 
 The framework-independent contracts are maintained in the library README:
 

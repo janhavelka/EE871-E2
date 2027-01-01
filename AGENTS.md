@@ -148,9 +148,10 @@ Rules:
   custom reads, all writes, PEC failures, and timeouts are never retried.
   The optional bounded `allowReadRetry` callback can veto further attempts for
   application cancellation, deadlines, or latched HAL errors. No hidden reset.
-- Once the driver is `OFFLINE`, normal bus operations should fail quickly with a
-  precise status until explicit recovery succeeds. Diagnostics and recovery
-  paths may still touch the bus.
+- `OFFLINE` is a label. It refuses no call, and the next good transfer returns
+  to `READY`.
+- While the driver does not know what the probe supports, typed calls that need
+  a feature flag return `STATE_UNKNOWN` before traffic.
 - Keep sensor-domain failures separate from transport health. A reported CO2
   sensor status error or validated out-of-range reading is not the same as an
   E2 communication failure when bus I/O succeeded.
@@ -358,16 +359,16 @@ enum class DriverState : uint8_t {
   UNINIT,    // begin() not called or end() called
   READY,     // Operational, consecutiveFailures == 0
   DEGRADED,  // 1 <= consecutiveFailures < offlineThreshold
-  OFFLINE    // Latched; ordinary operations fail fast until recover() succeeds
+  OFFLINE    // consecutiveFailures >= offlineThreshold or recover() failed; only a label
 };
 ```
 
 State transitions:
 - `begin()` success -> READY
 - Any E2 transfer failure in READY -> DEGRADED
-- Tracked success in DEGRADED -> READY
-- Only successful recover() restores an OFFLINE session to READY
-- Failed recover() from READY/DEGRADED/OFFLINE clears capabilities and latches OFFLINE
+- Tracked success in DEGRADED or OFFLINE -> READY
+- Successful recover() -> READY
+- Failed recover() from READY/DEGRADED/OFFLINE forgets the capabilities and sets OFFLINE
 - Failures reach `offlineThreshold` -> OFFLINE
 - `end()` -> UNINIT
 
@@ -381,7 +382,7 @@ Public API (readStatus, readCo2Fast, readCo2Average, customRead, customWrite)
 Protocol helpers (readControlByte, customRead/write)
     v
 TRACKED wrappers (_readControlByteTracked, _writeCommandTracked)
-    v  <- OFFLINE guard and ordinary transfer health tracking live here
+    v  <- ordinary transfer health tracking lives here
 RAW wrappers (_readControlByteRaw, _writeCommandRaw)
     v
 Transport callbacks (Config::setScl/setSda/readScl/readSda/delayUs)
@@ -395,16 +396,13 @@ Transport callbacks (Config::setScl/setSda/readScl/readSda/delayUs)
   separate from health; eligible NACKs are counted even when retry is disabled.
   The latest NACK-bearing frame's outcome stays cached through later ordinary
   successes. Session retry diagnostics reset on end/begin, not recover.
-- The ordinary-operation OFFLINE guard lives only at the two tracked transfer
-  wrappers, `_readControlByteTracked` and `_writeCommandTracked`. Both use
-  `_offlineStatus()` to retain the last code/detail and mark a latched reply.
 - `_busResetRaw()` provides health-neutral bounded reset clocks and STOP.
 - `_validateIdentityRaw()` checks group, subgroup, and CO2 capability;
   `_readFeatureFlagsRaw()` loads capability flags into temporary values.
 - `probe()` uses RAW wrappers -> no health tracking (diagnostic only).
 - `recover()` delegates to `_recoverTracked()`, which uses those raw helpers
-  and calls `_updateHealth()` once for the entire attempt. Failure invalidates
-  capabilities and latches OFFLINE; only full success installs the new cache.
+  and calls `_updateHealth()` once for the entire attempt. Failure calls
+  `invalidateDeviceState()` and sets OFFLINE; only full success installs the new cache.
 - Ordinary read and volatile pointer-write STOPs use `bitTimeoutUs`.
   Only direct custom-memory write STOPs use `flashStretchTimeoutUs` for the
   documented EE871 flash extension, at every supported device address.
@@ -425,9 +423,10 @@ Transport callbacks (Config::setScl/setSda/readScl/readSda/delayUs)
 - `_lastOkMs` - timestamp of last successful E2 operation
 - `_lastErrorMs` - timestamp of last failed E2 operation
 - `_lastError` - most recent error Status
+- `_lastCleanupError` - STOP result after the last transfer that had already failed
 - `_consecutiveFailures` - failures since last success (resets on success)
 - `_totalFailures` / `_totalSuccess` - session counters (reset on end/begin,
-  retained by recovery, wrap at max)
+  retained by recovery, stop at max)
 
 ---
 

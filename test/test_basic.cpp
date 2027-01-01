@@ -1,6 +1,8 @@
 /// @file test_basic.cpp
 /// @brief Native contract tests for EE871 validation and lifecycle guards.
 
+#include <cstdio>
+#include <cstring>
 #include <initializer_list>
 #include <type_traits>
 
@@ -110,7 +112,7 @@ void test_calibration_guards_reject_missing_or_malformed_support_without_writes(
       const uint8_t address = operation == 4 ? cmd::CUSTOM_ADJUSTMENT_POINT_SUPPORT
                                              : cmd::CUSTOM_ADJUSTMENT_SUPPORT;
       TEST_ASSERT_EQUAL_INT32((static_cast<int32_t>(address) << 8) | flags, st.detail);
-      TEST_ASSERT_EQUAL_UINT32(readsBefore + 1, fake.controlCount(0x51));
+      TEST_ASSERT_EQUAL_UINT32(readsBefore + 2, fake.controlCount(0x51));
       TEST_ASSERT_EQUAL_INT16(-123, offset);
       TEST_ASSERT_EQUAL_UINT16(456, gain);
       TEST_ASSERT_EQUAL_UINT16(789, lower);
@@ -170,7 +172,7 @@ void test_supported_calibration_helpers_preserve_full_value_ranges() {
   TEST_ASSERT_FALSE(dev.persistentConfigDirty());
 }
 
-void test_calibration_support_transfer_failures_preserve_outputs_and_latch_offline() {
+void test_calibration_support_transfer_failures_preserve_outputs_and_count_each_call() {
   for (uint8_t operation = 0; operation < 5; ++operation) {
     for (uint8_t fault = 0; fault < 4; ++fault) {
       FakeE2Transport fake;
@@ -199,12 +201,13 @@ void test_calibration_support_transfer_failures_preserve_outputs_and_latch_offli
       TEST_ASSERT_EQUAL_UINT32(1, dev.totalFailures());
       TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(DriverState::OFFLINE),
                               static_cast<uint8_t>(dev.state()));
+      // OFFLINE refuses nothing: the same fault costs the same time and counts again.
       const uint32_t elapsedBefore = fake.elapsedUs();
-      const Status latched = callCalibrationHelper(dev, operation, offset, gain, lower, upper);
-      TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(st.code), static_cast<uint8_t>(latched.code));
-      TEST_ASSERT_EQUAL_INT32(st.detail, latched.detail);
-      TEST_ASSERT_EQUAL_UINT32(elapsedBefore, fake.elapsedUs());
-      TEST_ASSERT_EQUAL_UINT32(1, dev.totalFailures());
+      if (fault == 1) fake.nackNextReadMainCommand(cmd::MAIN_CUSTOM_PTR);
+      if (fault == 2) fake.corruptNextCustomReadPec(address);
+      assertSameStatus(st, callCalibrationHelper(dev, operation, offset, gain, lower, upper));
+      TEST_ASSERT_TRUE(fake.elapsedUs() > elapsedBefore);
+      TEST_ASSERT_EQUAL_UINT32(2, dev.totalFailures());
     }
   }
 }
@@ -361,10 +364,11 @@ void test_auto_adjust_status_transport_failures_preserve_output() {
     TEST_ASSERT_TRUE(running);
     TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(DriverState::OFFLINE),
                             static_cast<uint8_t>(dev.state()));
-    const uint32_t elapsedBefore = fake.elapsedUs();
-    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(st.code),
-                            static_cast<uint8_t>(dev.readAutoAdjustStatus(running).code));
-    TEST_ASSERT_EQUAL_UINT32(elapsedBefore, fake.elapsedUs());
+    fake.setDevicePresent(true);
+    fake.setHoldSclLow(false);
+    TEST_ASSERT_TRUE(dev.readAutoAdjustStatus(running).ok());
+    TEST_ASSERT_FALSE(running);
+    TEST_ASSERT_TRUE(dev.state() == DriverState::READY);
   }
 }
 
@@ -1319,10 +1323,10 @@ void test_checked_samples_preserve_known_and_unknown_sensor_codes_without_health
       TEST_ASSERT_TRUE(result.errorCodeValid);
       TEST_ASSERT_EQUAL_UINT8(code, result.errorCode);
       const uint8_t expected[] = {static_cast<uint8_t>(average ? 0xE1 : 0xC1),
-                                 static_cast<uint8_t>(average ? 0xF1 : 0xD1), 0x71, 0x50, 0x51};
-      TEST_ASSERT_EQUAL_UINT8(5, bus.count);
+                                 static_cast<uint8_t>(average ? 0xF1 : 0xD1), 0x71, 0x50, 0x51, 0x50, 0x51};
+      TEST_ASSERT_EQUAL_UINT8(7, bus.count);
       TEST_ASSERT_EQUAL_UINT8_ARRAY(expected, bus.controls, sizeof(expected));
-      TEST_ASSERT_EQUAL_UINT32(5, dev.totalSuccess());
+      TEST_ASSERT_EQUAL_UINT32(7, dev.totalSuccess());
       TEST_ASSERT_EQUAL_UINT32(0, dev.totalFailures());
       TEST_ASSERT_TRUE(dev.lastError().ok());
       TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(DriverState::READY), static_cast<uint8_t>(dev.state()));
@@ -1392,7 +1396,7 @@ void test_checked_samples_keep_sensor_evidence_when_error_detail_transfer_fails(
   }
 }
 
-void test_checked_samples_require_initialized_session_and_respect_offline_latch() {
+void test_checked_samples_require_initialized_session_and_go_on_while_offline() {
   const bool modes[] = {false, true};
   for (bool average : modes) {
     FakeE2Transport fake;
@@ -1420,17 +1424,14 @@ void test_checked_samples_require_initialized_session_and_respect_offline_latch(
     TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(DriverState::OFFLINE), static_cast<uint8_t>(dev.state()));
     fake.resetElapsed();
     const uint32_t failures = dev.totalFailures();
-    const Status latched = readCheckedSample(dev, average, result);
-    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(absent.code), static_cast<uint8_t>(latched.code));
-    TEST_ASSERT_EQUAL_INT32(absent.detail, latched.detail);
-    TEST_ASSERT_EQUAL_STRING("Driver offline; call recover()", latched.msg);
-    assertSameStatus(latched, result.valueReadStatus);
-    TEST_ASSERT_EQUAL_UINT32(0, fake.elapsedUs());
-    TEST_ASSERT_EQUAL_UINT32(failures, dev.totalFailures());
+    assertSameStatus(absent, readCheckedSample(dev, average, result));
+    assertSameStatus(absent, result.valueReadStatus);
+    TEST_ASSERT_TRUE(fake.elapsedUs() > 0);
+    TEST_ASSERT_EQUAL_UINT32(failures + 1U, dev.totalFailures());
     TEST_ASSERT_EQUAL_UINT32(0, fake.controlCount(0x71));
     fake.setDevicePresent(true);
-    TEST_ASSERT_TRUE(dev.recover().ok());
     TEST_ASSERT_TRUE(readCheckedSample(dev, average, result).ok());
+    TEST_ASSERT_TRUE(dev.state() == DriverState::READY);
     TEST_ASSERT_TRUE(result.ppmValid);
   }
 }
@@ -1722,7 +1723,7 @@ void test_custom_write_verify_mismatch_returns_precise_error() {
   TEST_ASSERT_EQUAL_INT32(0x11, st.detail);
 }
 
-void test_offline_threshold_and_recover_after_replug() {
+void test_offline_is_a_label_that_a_good_transfer_clears() {
   FakeE2Transport fake;
   EE871::EE871 dev;
   TEST_ASSERT_TRUE(beginFakeDevice(dev, fake, 2).ok());
@@ -1749,42 +1750,28 @@ void test_offline_threshold_and_recover_after_replug() {
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(DriverState::OFFLINE),
                           static_cast<uint8_t>(dev.state()));
 
-  const uint32_t elapsedBeforeBlockedRead = fake.elapsedUs();
-  const uint32_t failuresBeforeBlockedRead = dev.totalFailures();
-  const uint32_t successesBeforeBlockedRead = dev.totalSuccess();
-  st = dev.readStatus(status);
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::NACK),
-                          static_cast<uint8_t>(st.code));
-  TEST_ASSERT_EQUAL_UINT32(elapsedBeforeBlockedRead, fake.elapsedUs());
-  TEST_ASSERT_EQUAL_UINT32(failuresBeforeBlockedRead, dev.totalFailures());
-  TEST_ASSERT_EQUAL_UINT32(successesBeforeBlockedRead, dev.totalSuccess());
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(DriverState::OFFLINE),
-                          static_cast<uint8_t>(dev.state()));
-
-  st = dev.customWrite(cmd::CUSTOM_FILTER_CO2, 10);
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::NACK),
-                          static_cast<uint8_t>(st.code));
-  TEST_ASSERT_EQUAL_UINT32(elapsedBeforeBlockedRead, fake.elapsedUs());
-
   const uint32_t failuresBeforeProbe = dev.totalFailures();
   const uint32_t successesBeforeProbe = dev.totalSuccess();
   TEST_ASSERT_TRUE(dev.probe().ok());
-  TEST_ASSERT_TRUE(fake.elapsedUs() > elapsedBeforeBlockedRead);
   TEST_ASSERT_EQUAL_UINT32(failuresBeforeProbe, dev.totalFailures());
   TEST_ASSERT_EQUAL_UINT32(successesBeforeProbe, dev.totalSuccess());
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(DriverState::OFFLINE),
                           static_cast<uint8_t>(dev.state()));
 
   dev.tick(300);
-  st = dev.recover();
-  TEST_ASSERT_TRUE(st.ok());
+  fake.resetElapsed();
+  TEST_ASSERT_TRUE(dev.customWrite(cmd::CUSTOM_FILTER_CO2, 10).ok());
+  TEST_ASSERT_TRUE(fake.elapsedUs() > 0);
+  TEST_ASSERT_EQUAL_UINT8(10, fake.memory(cmd::CUSTOM_FILTER_CO2));
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(DriverState::READY),
                           static_cast<uint8_t>(dev.state()));
   TEST_ASSERT_EQUAL_UINT8(0, dev.consecutiveFailures());
-  TEST_ASSERT_EQUAL_UINT32(successesBeforeProbe + 1U, dev.totalSuccess());
+  TEST_ASSERT_EQUAL_UINT32(successesBeforeProbe + 5U, dev.totalSuccess());
+  TEST_ASSERT_EQUAL_UINT32(300, dev.lastOkMs());
+  TEST_ASSERT_TRUE(dev.capabilitiesKnown());
 }
 
-void test_failed_recovery_is_atomic_and_keeps_offline_latched() {
+void test_failed_recovery_is_atomic_and_sets_offline() {
   FakeE2Transport fake;
   EE871::EE871 dev;
   TEST_ASSERT_TRUE(beginFakeDevice(dev, fake, 1).ok());
@@ -2120,8 +2107,8 @@ void test_transfer_failure_survives_cleanup_stop_timeout() {
                             static_cast<uint8_t>(st.code));
     TEST_ASSERT_EQUAL_STRING(badPec ? "PEC mismatch" : "Control byte NACK", st.msg);
     TEST_ASSERT_EQUAL_INT32(badPec ? 0x70 : 0, st.detail);
-    // Fake defaults: START 108 us, each bit 210 us, failed STOP 110 us.
-    TEST_ASSERT_EQUAL_UINT32(108U + (badPec ? 27U : 9U) * 210U +
+    // Fake defaults: START 204 us, each bit 210 us, failed STOP 110 us.
+    TEST_ASSERT_EQUAL_UINT32(204U + (badPec ? 27U : 9U) * 210U +
                                 110U + stopTimeoutUs, fake.elapsedUs());
     TEST_ASSERT_TRUE(fake.masterSclReleased());
     TEST_ASSERT_TRUE(fake.masterSdaReleased());
@@ -2130,7 +2117,7 @@ void test_transfer_failure_survives_cleanup_stop_timeout() {
   }
 }
 
-void test_failed_recover_clears_capabilities_and_latches_from_ready_or_degraded() {
+void test_failed_recover_clears_capabilities_and_sets_offline_from_ready_or_degraded() {
   const uint8_t thresholds[] = {1, 5, 255};
   for (uint8_t threshold : thresholds) {
     for (uint8_t failure = 0; failure < 4; ++failure) {
@@ -2158,7 +2145,7 @@ void test_failed_recover_clears_capabilities_and_latches_from_ready_or_degraded(
                               static_cast<uint8_t>(dev.state()));
       TEST_ASSERT_EQUAL_UINT32(failuresBefore + 1U, dev.totalFailures());
       TEST_ASSERT_EQUAL_UINT32(successesBefore, dev.totalSuccess());
-      TEST_ASSERT_TRUE(dev.consecutiveFailures() >= threshold);
+      TEST_ASSERT_EQUAL_UINT8(failuresBefore + 1U, dev.consecutiveFailures());
       TEST_ASSERT_FALSE(dev.hasSerialNumber());
       TEST_ASSERT_FALSE(dev.hasPartName());
       TEST_ASSERT_FALSE(dev.hasAddressConfig());
@@ -2178,14 +2165,18 @@ void test_failed_recover_clears_capabilities_and_latches_from_ready_or_degraded(
       fake.setDevicePresent(true);
       fake.setHoldSclLow(false);
       fake.resetElapsed();
-      TEST_ASSERT_FALSE(dev.startAutoAdjust().ok());
-      uint8_t value = 0;
-      TEST_ASSERT_FALSE(dev.readStatus(value).ok());
-      TEST_ASSERT_FALSE(dev.resyncPersistentConfig().ok());
+      TEST_ASSERT_TRUE(dev.startAutoAdjust().code == Err::STATE_UNKNOWN);
+      TEST_ASSERT_TRUE(dev.resyncPersistentConfig().code == Err::STATE_UNKNOWN);
       TEST_ASSERT_EQUAL_UINT32(0, fake.elapsedUs());
       TEST_ASSERT_EQUAL_UINT32(failuresBefore + 1U, dev.totalFailures());
       TEST_ASSERT_EQUAL_UINT32(successesBefore, dev.totalSuccess());
+      uint8_t value = 0;
+      fake.setCorruptReadPec(false);
+      TEST_ASSERT_TRUE(dev.readStatus(value).ok());
+      TEST_ASSERT_TRUE(dev.state() == DriverState::READY);
+      TEST_ASSERT_FALSE(dev.capabilitiesKnown());
       TEST_ASSERT_TRUE(dev.recover().ok());
+      TEST_ASSERT_TRUE(dev.capabilitiesKnown());
       TEST_ASSERT_TRUE(dev.hasAutoAdjust());
       TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(DriverState::READY),
                               static_cast<uint8_t>(dev.state()));
@@ -2193,7 +2184,7 @@ void test_failed_recover_clears_capabilities_and_latches_from_ready_or_degraded(
   }
 }
 
-void test_offline_replay_marks_message_and_preserves_original_diagnostics() {
+void test_offline_session_keeps_the_last_error_and_goes_on() {
   FakeE2Transport fake;
   EE871::EE871 dev;
   TEST_ASSERT_TRUE(beginFakeDevice(dev, fake, 1).ok());
@@ -2204,22 +2195,18 @@ void test_offline_replay_marks_message_and_preserves_original_diagnostics() {
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::PEC_MISMATCH), static_cast<uint8_t>(failure.code));
   TEST_ASSERT_NOT_EQUAL(0, failure.detail);
   fake.setCorruptReadPec(false);
-  fake.resetElapsed();
-  dev.tick(456);
-  const Status replays[] = {dev.readStatus(value), dev.customWrite(cmd::CUSTOM_FILTER_CO2, 10),
-                            dev.resyncPersistentConfig()};
-  for (const Status& replay : replays) {
-    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(failure.code), static_cast<uint8_t>(replay.code));
-    TEST_ASSERT_EQUAL_INT32(failure.detail, replay.detail);
-    TEST_ASSERT_EQUAL_STRING("Driver offline; call recover()", replay.msg);
-  }
-  const SettingsSnapshot snap = dev.getSettings();
-  assertSameStatus(failure, snap.lastError);
-  TEST_ASSERT_EQUAL_UINT32(123, snap.lastErrorMs);
-  TEST_ASSERT_EQUAL_UINT32(1, snap.totalFailures);
-  TEST_ASSERT_EQUAL_UINT32(0, fake.elapsedUs());
   TEST_ASSERT_TRUE(dev.busReset().ok());
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(DriverState::OFFLINE), static_cast<uint8_t>(dev.state()));
+  dev.tick(456);
+  TEST_ASSERT_TRUE(dev.readStatus(value).ok());
+  TEST_ASSERT_TRUE(dev.customWrite(cmd::CUSTOM_FILTER_CO2, 10).ok());
+  TEST_ASSERT_TRUE(dev.resyncPersistentConfig().ok());
+  const SettingsSnapshot snap = dev.getSettings();
+  TEST_ASSERT_TRUE(snap.state == DriverState::READY);
+  assertSameStatus(failure, snap.lastError);
+  TEST_ASSERT_EQUAL_UINT32(123, snap.lastErrorMs);
+  TEST_ASSERT_EQUAL_UINT32(456, snap.lastOkMs);
+  TEST_ASSERT_EQUAL_UINT32(1, snap.totalFailures);
 }
 
 void test_flash_stretch_config_boundaries() {
@@ -2484,9 +2471,9 @@ void test_retry_exhaustion_counts_one_health_failure_and_preserves_session() {
   TEST_ASSERT_EQUAL_UINT32(0, stats.recovered);
   TEST_ASSERT_EQUAL_UINT8(3, stats.lastRetriesUsed);
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::NACK), static_cast<uint8_t>(stats.lastError.code));
-  fake.resetElapsed();
-  TEST_ASSERT_FALSE(dev.readStatus(value).ok());
-  TEST_ASSERT_EQUAL_UINT32(0, fake.elapsedUs());
+  // OFFLINE refuses nothing. The next read is a new one.
+  TEST_ASSERT_TRUE(dev.readStatus(value).ok());
+  TEST_ASSERT_TRUE(dev.state() == DriverState::READY);
   TEST_ASSERT_EQUAL_UINT32(4, dev.readRetryDiagnostics().controlNacks);
   TEST_ASSERT_TRUE(dev.recover().ok());
   TEST_ASSERT_EQUAL_UINT32(4, dev.readRetryDiagnostics().controlNacks);
@@ -2751,6 +2738,7 @@ void test_persistent_operation_success_preserves_outer_api_and_all_requested_byt
   static_assert(PersistentOperationResult::CAPACITY == cmd::CUSTOM_PART_NAME_LEN);
   for (uint8_t operation = 0; operation < 10; ++operation) {
     FakeE2Transport fake;
+    fake.setDeviceAddress(0);
     EE871::EE871 dev;
     TEST_ASSERT_TRUE(beginFakeDevice(dev, fake).ok());
     const Status st = callEvidenceMutation(dev, operation, EVIDENCE_PART_NAME);
@@ -2914,7 +2902,7 @@ void test_persistent_operation_interval_readback_keeps_validated_byte_evidence()
     TEST_ASSERT_TRUE(beginFakeDevice(dev, fake).ok());
     if (fault == 0) fake.dropNextWriteCommitToAddress(cmd::CUSTOM_INTERVAL_H);
     if (fault == 1) fake.corruptReadPecAfterNextWrite(cmd::CUSTOM_INTERVAL_L);
-    if (fault == 2) fake.corruptReadPecAfterNextWrite(cmd::CUSTOM_INTERVAL_H);
+    if (fault == 2) fake.corruptNextCustomReadPec(0xC7, 1); // Fail after confirming the low byte.
     const Status st = dev.writeMeasurementInterval(700);
     TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(fault == 0 ? Err::E2_ERROR : Err::PEC_MISMATCH),
                             static_cast<uint8_t>(st.code));
@@ -3061,16 +3049,19 @@ void test_single_persistent_write_failures_retain_uncertainty() {
   for (uint8_t operation = 0; operation < 4; ++operation) {
     for (uint8_t fault = 0; fault < 6; ++fault) {
       FakeE2Transport fake;
+      fake.setDeviceAddress(0);
       Config cfg = fake.makeConfig();
       EE871::EE871 dev;
       TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+      // The address write looks first: a custom read of two passes (134 clocks) and a NACK (11).
+      const uint8_t before = operation == 2 ? 145 : 0;
       if (fault == 0) fake.dropNextWriteCommitToAddress(targets[operation]);
       if (fault == 1) fake.corruptReadPecAfterNextWrite(targets[operation]);
-      if (fault == 2) fake.stretchClockReleaseAfter(38, cfg.flashStretchTimeoutUs + 1U);
-      if (fault == 3) fake.stretchClockReleaseAfter(37, cfg.bitTimeoutUs + 1U);
-      if (fault == 4) fake.stretchClockReleaseAfter(32, cfg.bitTimeoutUs + 1U);
+      if (fault == 2) fake.stretchClockReleaseAfter(before + 38, cfg.flashStretchTimeoutUs + 1U);
+      if (fault == 3) fake.stretchClockReleaseAfter(before + 37, cfg.bitTimeoutUs + 1U);
+      if (fault == 4) fake.stretchClockReleaseAfter(before + 32, cfg.bitTimeoutUs + 1U);
       // Write frame (38 clocks), pointer frame (38), then read frame STOP (29).
-      if (fault == 5) fake.stretchClockReleaseAfter(105, cfg.bitTimeoutUs + 1U);
+      if (fault == 5) fake.stretchClockReleaseAfter(before + 105, cfg.bitTimeoutUs + 1U);
       const uint32_t failuresBefore = dev.totalFailures();
       const Status st = callSinglePersistentWrite(dev, operation);
       const Err expected = fault == 0 ? Err::E2_ERROR
@@ -3114,13 +3105,15 @@ void test_single_persistent_write_success_and_definite_rejection_stay_clean() {
   for (uint8_t operation = 0; operation < 4; ++operation) {
     for (uint8_t fault = 0; fault < 6; ++fault) {
       FakeE2Transport fake;
+      fake.setDeviceAddress(0);
       Config cfg = fake.makeConfig();
       EE871::EE871 dev;
       TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+      const bool looksFirst = operation == 2;  // and finds no probe if it is gone
       if (fault == 1) fake.setDevicePresent(false);
       if (fault == 2) fake.failNextWriteToAddress(targets[operation]);
       if (fault == 3 || fault == 4) fake.nackNextWritePec();
-      if (fault == 4) fake.stretchClockReleaseAfter(38, cfg.flashStretchTimeoutUs + 1U);
+      if (fault == 4) fake.stretchClockReleaseAfter(looksFirst ? 145 + 38 : 38, cfg.flashStretchTimeoutUs + 1U);
       if (fault == 5) fake.nackNextWriteData();
       const Status st = callSinglePersistentWrite(dev, operation);
       TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(fault == 0 ? Err::OK : Err::NACK),
@@ -3133,7 +3126,7 @@ void test_single_persistent_write_success_and_definite_rejection_stay_clean() {
       const PersistentOperationResult evidence = dev.getLastPersistentOperation();
       TEST_ASSERT_EQUAL_UINT8(values[operation], evidence.requested[0]);
       TEST_ASSERT_EQUAL_HEX16(1, evidence.requestedValidMask);
-      TEST_ASSERT_EQUAL_HEX16(1, evidence.attemptedMask);
+      TEST_ASSERT_EQUAL_HEX16(looksFirst && fault == 1 ? 0 : 1, evidence.attemptedMask);
       TEST_ASSERT_EQUAL_HEX16(fault == 0 ? 1 : 0, evidence.possibleEffectMask);
       TEST_ASSERT_EQUAL_HEX16(fault == 0 ? 1 : 0, evidence.acknowledgedMask);
       TEST_ASSERT_EQUAL_HEX16(fault == 0 ? 1 : 0, evidence.observedValidMask);
@@ -3190,27 +3183,20 @@ void test_final_pec_sample_controls_uncertainty_when_clock_low_fails() {
 }
 
 void test_persistent_operation_rejection_keeps_earlier_pending_target_and_cause() {
-  for (bool offline : {false, true}) {
+  for (uint8_t threshold : {5, 1}) {
     FakeE2Transport fake;
     EE871::EE871 dev;
-    TEST_ASSERT_TRUE(beginFakeDevice(dev, fake, offline ? 1 : 5).ok());
+    TEST_ASSERT_TRUE(beginFakeDevice(dev, fake, threshold).ok());
     fake.corruptReadPecAfterNextWrite(cmd::CUSTOM_FILTER_CO2);
     const Status first = dev.writeCo2Filter(42);
     TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::PEC_MISMATCH), static_cast<uint8_t>(first.code));
-    const uint32_t elapsed = fake.elapsedUs();
-    if (!offline) fake.nackNextWritePec();
+    fake.nackNextWritePec();
     const Status rejected = dev.customWrite(0xFD, 0x5A);
-    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(offline ? Err::PEC_MISMATCH : Err::NACK),
-                            static_cast<uint8_t>(rejected.code));
-    if (offline) {
-      TEST_ASSERT_EQUAL_STRING("Driver offline; call recover()", rejected.msg);
-      TEST_ASSERT_EQUAL_INT32(first.detail, rejected.detail);
-      TEST_ASSERT_EQUAL_UINT32(elapsed, fake.elapsedUs());
-    }
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::NACK), static_cast<uint8_t>(rejected.code));
     assertPersistentOperation(dev, PersistentOperation::CUSTOM_WRITE, 0xFD, 1, rejected);
     const PersistentOperationResult evidence = dev.getLastPersistentOperation();
     TEST_ASSERT_EQUAL_HEX16(1, evidence.requestedValidMask);
-    TEST_ASSERT_EQUAL_HEX16(offline ? 0 : 1, evidence.attemptedMask);
+    TEST_ASSERT_EQUAL_HEX16(1, evidence.attemptedMask);
     TEST_ASSERT_EQUAL_HEX16(0, evidence.possibleEffectMask);
     TEST_ASSERT_EQUAL_HEX16(0, evidence.acknowledgedMask);
     TEST_ASSERT_EQUAL_HEX16(0, evidence.observedValidMask);
@@ -3221,7 +3207,6 @@ void test_persistent_operation_rejection_keeps_earlier_pending_target_and_cause(
     TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::PEC_MISMATCH),
                             static_cast<uint8_t>(dev.resyncPersistentConfig().code));
     assertDirtyWithOriginalError(dev, first);
-    if (offline) TEST_ASSERT_TRUE(dev.recover().ok());
     // The rejected target must not enter the pending set.
     fake.corruptNextCustomReadPec(0xFD);
     TEST_ASSERT_TRUE(dev.resyncPersistentConfig().ok());
@@ -3289,9 +3274,6 @@ void test_pending_single_write_survives_offline_recovery_and_reinitialization() 
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::PEC_MISMATCH), static_cast<uint8_t>(first.code));
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(DriverState::OFFLINE), static_cast<uint8_t>(dev.state()));
   assertDirtyWithOriginalError(dev, first);
-  const uint32_t elapsed = fake.elapsedUs();
-  TEST_ASSERT_FALSE(dev.resyncPersistentConfig().ok());
-  TEST_ASSERT_EQUAL_UINT32(elapsed, fake.elapsedUs());
   TEST_ASSERT_TRUE(dev.recover().ok());
   assertDirtyWithOriginalError(dev, first);
   assertSamePersistentOperation(evidence, dev.getLastPersistentOperation());
@@ -3495,7 +3477,7 @@ void test_resync_retains_pending_fields_when_their_support_disappears() {
   }
 }
 
-void test_pending_auto_adjust_offline_resync_replays_transport_failure_without_io() {
+void test_pending_auto_adjust_resync_needs_known_capabilities() {
   FakeE2Transport fake;
   EE871::EE871 dev;
   TEST_ASSERT_TRUE(beginFakeDevice(dev, fake).ok());
@@ -3509,10 +3491,7 @@ void test_pending_auto_adjust_offline_resync_replays_transport_failure_without_i
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(DriverState::OFFLINE), static_cast<uint8_t>(dev.state()));
   const uint32_t elapsedBefore = fake.elapsedUs();
   const uint32_t failuresBefore = dev.totalFailures();
-  const Status replay = dev.resyncPersistentConfig();
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(failedRecovery.code), static_cast<uint8_t>(replay.code));
-  TEST_ASSERT_EQUAL_INT32(failedRecovery.detail, replay.detail);
-  TEST_ASSERT_EQUAL_STRING("Driver offline; call recover()", replay.msg);
+  TEST_ASSERT_TRUE(dev.resyncPersistentConfig().code == Err::STATE_UNKNOWN);
   TEST_ASSERT_EQUAL_UINT32(elapsedBefore, fake.elapsedUs());
   TEST_ASSERT_EQUAL_UINT32(failuresBefore, dev.totalFailures());
   assertDirtyWithOriginalError(dev, first);
@@ -3628,7 +3607,7 @@ void test_maintenance_wait_fallback_preserves_one_micro_delay_per_millisecond() 
       TEST_ASSERT_TRUE(performMaintenanceWrite(dev, interval).ok());
       TEST_ASSERT_EQUAL_UINT32(wait, bus.oneMsDelays);
       TEST_ASSERT_EQUAL_UINT32(interval ? 2 : 1, bus.fake.controlCount(0x10));
-      TEST_ASSERT_EQUAL_UINT32(interval ? 5 : 3, dev.totalSuccess());
+      TEST_ASSERT_EQUAL_UINT32(interval ? 8 : 5, dev.totalSuccess());
       TEST_ASSERT_EQUAL_UINT32(0, dev.totalFailures());
       TEST_ASSERT_EQUAL_UINT32(0, bus.longDelayCalls);
       TEST_ASSERT_EQUAL_UINT32(0, bus.yieldCalls);
@@ -3680,7 +3659,7 @@ void test_maintenance_wait_callbacks_cover_slice_boundaries_and_order() {
             TEST_ASSERT_EQUAL_UINT8(2, bus.events[event + 1U]);
           }
         }
-        TEST_ASSERT_EQUAL_UINT32(interval ? 5 : 3, dev.totalSuccess());
+        TEST_ASSERT_EQUAL_UINT32(interval ? 8 : 5, dev.totalSuccess());
         TEST_ASSERT_EQUAL_UINT32(0, dev.totalFailures());
         TEST_ASSERT_FALSE(dev.persistentConfigDirty());
       }
@@ -3875,7 +3854,7 @@ struct RequestedDelayBus {
   uint32_t releases = 0;
   uint32_t taskDelayCalls = 0;
   uint32_t yieldCalls = 0;
-  Stretch stretches[96] = {};
+  Stretch stretches[112] = {};
   size_t stretchCount = 0;
   uint32_t scheduledReleases = 0;
 
@@ -3888,7 +3867,7 @@ struct RequestedDelayBus {
     stretchCount = 0;
     scheduledReleases = 0;
     for (const Stretch& stretch : schedule) {
-      TEST_ASSERT_LESS_THAN_UINT32(96, stretchCount);
+      TEST_ASSERT_LESS_THAN_UINT32(112, stretchCount);
       stretches[stretchCount++] = stretch;
     }
   }
@@ -3896,7 +3875,7 @@ struct RequestedDelayBus {
   void appendDefaultFrame(uint8_t bytes, uint32_t stopStretch = 25000) {
     // One START release, nine releases per byte, one STOP release. A default
     // byte reaches 35 ms with 25 ms on bit 1 and 8,110 us on bit 2.
-    TEST_ASSERT_LESS_OR_EQUAL_UINT32(96, stretchCount + 2U + 2U * bytes);
+    TEST_ASSERT_LESS_OR_EQUAL_UINT32(112, stretchCount + 2U + 2U * bytes);
     stretches[stretchCount++] = {++scheduledReleases, 25000};
     for (uint8_t byte = 0; byte < bytes; ++byte) {
       stretches[stretchCount++] = {scheduledReleases + 1U, 25000};
@@ -4005,26 +3984,27 @@ void test_requested_delay_bounds_match_independent_operation_examples() {
     uint64_t expected[3]; // defaults, minimum accepted waits, maximum waits
   };
   const Case cases[] = {
-      {OperationKind::CONTROL_READ, cmd::MAIN_TYPE_LO, 1, {155610, 5901, 420930}},
-      {OperationKind::CO2_PAIR_READ, 0, 1, {311220, 11802, 841860}},
-      {OperationKind::CUSTOM_POINTER, 255, 1, {190610, 7792, 455930}},
-      {OperationKind::CUSTOM_READ, 255, 1, {346220, 13693, 876860}},
-      {OperationKind::CUSTOM_READ, 0, 256, {40026770, 1518448, 108214010}},
-      {OperationKind::CUSTOM_WRITE, cmd::CUSTOM_FILTER_CO2, 1, {1011830, 321484, 11307790}},
-      {OperationKind::CUSTOM_WRITE, cmd::CUSTOM_INTERVAL_L, 1, {2179270, 648869, 18036510}},
-      {OperationKind::CUSTOM_WRITE, cmd::CUSTOM_INTERVAL_H, 1, {2179270, 648869, 18036510}},
-      {OperationKind::INTERVAL_WRITE, 0, 1, {1833050, 635176, 17159650}},
-      {OperationKind::CO2_ADJUSTMENT_READ, 0, 1, {848050, 33287, 2174650}},
-      {OperationKind::CO2_CAL_POINTS_READ, 0, 1, {1159270, 45089, 3016510}},
-      {OperationKind::CO2_ADJUSTMENT_WRITE, 0, 1, {2369880, 656661, 23492440}},
-      {OperationKind::PART_NAME_WRITE, 0, 1, {16189280, 5143744, 180924640}},
-      {OperationKind::AUTO_ADJUST_START, 0, 1, {1358050, 335177, 12184650}},
-      {OperationKind::BEGIN, 0, 1, {4781990, 3051017, 53553320}},
-      {OperationKind::PROBE, 0, 1, {622440, 23604, 1683720}},
-      {OperationKind::RECOVER, 0, 1, {4781990, 3051017, 53553320}},
+      {OperationKind::CONTROL_READ, cmd::MAIN_TYPE_LO, 1, {155610, 5997, 420930}},
+      {OperationKind::CO2_PAIR_READ, 0, 1, {311220, 11994, 841860}},
+      {OperationKind::CUSTOM_POINTER, 255, 1, {190610, 7888, 455930}},
+      {OperationKind::CUSTOM_READ, 255, 1, {692440, 27770, 1753720}},
+      {OperationKind::CUSTOM_READ, 0, 256, {80053540, 3086240, 216428020}},
+      {OperationKind::CUSTOM_WRITE, cmd::CUSTOM_FILTER_CO2, 1, {1358050, 335657, 12184650}},
+      {OperationKind::CUSTOM_WRITE, cmd::CUSTOM_BUS_ADDRESS, 1, {2206100, 369424, 14359300}},
+      {OperationKind::CUSTOM_WRITE, cmd::CUSTOM_INTERVAL_L, 1, {3027320, 683308, 20211160}},
+      {OperationKind::CUSTOM_WRITE, cmd::CUSTOM_INTERVAL_H, 1, {3027320, 683308, 20211160}},
+      {OperationKind::INTERVAL_WRITE, 0, 1, {2334880, 655538, 18457440}},
+      {OperationKind::CO2_ADJUSTMENT_READ, 0, 1, {1696100, 67534, 4349300}},
+      {OperationKind::CO2_CAL_POINTS_READ, 0, 1, {2318540, 91522, 6033020}},
+      {OperationKind::CO2_ADJUSTMENT_WRITE, 0, 1, {3408540, 699084, 26123020}},
+      {OperationKind::PART_NAME_WRITE, 0, 1, {21728800, 5370512, 194954400}},
+      {OperationKind::AUTO_ADJUST_START, 0, 1, {2050490, 363427, 13938370}},
+      {OperationKind::BEGIN, 0, 1, {5439430, 3077664, 55272040}},
+      {OperationKind::PROBE, 0, 1, {622440, 23988, 1683720}},
+      {OperationKind::RECOVER, 0, 1, {5439430, 3077664, 55272040}},
       {OperationKind::BUS_RESET, 0, 1, {3502110, 3001918, 50150880}},
-      {OperationKind::PERSISTENT_RESYNC, 0, 1, {94704890, 3740764, 240365570}},
-      {OperationKind::CO2_CHECKED_SAMPLE, 0, 1, {813050, 31396, 2139650}},
+      {OperationKind::PERSISTENT_RESYNC, 0, 1, {190794660, 7642476, 484238580}},
+      {OperationKind::CO2_CHECKED_SAMPLE, 0, 1, {1159270, 45761, 3016510}},
   };
   for (uint8_t profile = 0; profile < 3; ++profile) {
     RequestedDelayBus bus;
@@ -4141,9 +4121,9 @@ void test_requested_delay_validation_agrees_with_begin_and_preserves_zero_waits(
     cfg.longDelaySliceMs = slice;
     cfg.writeDelayMs = 0;
     cfg.intervalWriteDelayMs = 0;
-    TEST_ASSERT_EQUAL_UINT64(861830,
+    TEST_ASSERT_EQUAL_UINT64(1208050,
         requestedBound(cfg, OperationKind::CUSTOM_WRITE, cmd::CUSTOM_FILTER_CO2));
-    TEST_ASSERT_EQUAL_UINT64(1533050, requestedBound(cfg, OperationKind::INTERVAL_WRITE));
+    TEST_ASSERT_EQUAL_UINT64(2034880, requestedBound(cfg, OperationKind::INTERVAL_WRITE));
     TEST_ASSERT_EQUAL_UINT32(0, bus.callbackCalls);
     TEST_ASSERT_EQUAL_UINT8(0, cfg.offlineThreshold);
     EE871::EE871 dev;
@@ -4158,8 +4138,8 @@ void test_requested_delay_validation_agrees_with_begin_and_preserves_zero_waits(
 }
 
 void test_requested_delay_primitives_reach_their_hand_derived_bounds() {
-  const uint64_t readExpected[] = {155610, 5901, 420930};
-  const uint64_t pointerExpected[] = {190610, 7792, 455930};
+  const uint64_t readExpected[] = {155610, 5997, 420930};
+  const uint64_t pointerExpected[] = {190610, 7888, 455930};
   for (uint8_t profile = 0; profile < 3; ++profile) {
     RequestedDelayBus bus;
     Config cfg = bus.config();
@@ -4205,7 +4185,7 @@ void test_requested_delay_retry_bounds_cover_last_success_exhaustion_and_high_la
   const uint64_t successful[] = {155610, 242220, 328830, 415440};
   const uint64_t exhausted[] = {85610, 172220, 258830, 345440};
   const uint64_t pairs[] = {311220, 484440, 657660, 830880};
-  const uint64_t checked[] = {813050, 1072880, 1332710, 1592540};
+  const uint64_t checked[] = {1159270, 1419100, 1678930, 1938760};
   for (uint8_t retries = 0; retries <= 3; ++retries) {
     for (bool exhaust : {false, true}) {
       RequestedDelayBus bus;
@@ -4228,12 +4208,12 @@ void test_requested_delay_retry_bounds_cover_last_success_exhaustion_and_high_la
       TEST_ASSERT_EQUAL_UINT64(checked[retries], requestedBound(cfg, OperationKind::CO2_CHECKED_SAMPLE));
       TEST_ASSERT_EQUAL_UINT64(155610,
           requestedBound(cfg, OperationKind::CONTROL_READ, cmd::MAIN_TYPE_LO));
-      TEST_ASSERT_EQUAL_UINT64(346220,
+      TEST_ASSERT_EQUAL_UINT64(692440,
           requestedBound(cfg, OperationKind::CUSTOM_READ, cmd::CUSTOM_FILTER_CO2));
-      TEST_ASSERT_EQUAL_UINT64(1011830,
+      TEST_ASSERT_EQUAL_UINT64(1358050,
           requestedBound(cfg, OperationKind::CUSTOM_WRITE, cmd::CUSTOM_FILTER_CO2));
-      TEST_ASSERT_EQUAL_UINT64(4781990, requestedBound(cfg, OperationKind::BEGIN));
-      TEST_ASSERT_EQUAL_UINT64(94704890, requestedBound(cfg, OperationKind::PERSISTENT_RESYNC));
+      TEST_ASSERT_EQUAL_UINT64(5439430, requestedBound(cfg, OperationKind::BEGIN));
+      TEST_ASSERT_EQUAL_UINT64(190794660, requestedBound(cfg, OperationKind::PERSISTENT_RESYNC));
       TEST_ASSERT_EQUAL_UINT32(retries, dev.readRetryDiagnostics().retries);
     }
   }
@@ -4298,9 +4278,11 @@ void test_requested_delay_verified_write_reaches_bound_including_flash_stop_and_
     bus.appendDefaultFrame(4, 350000);
     bus.appendDefaultFrame(4);
     bus.appendDefaultFrame(3);
+    bus.appendDefaultFrame(4);
+    bus.appendDefaultFrame(3);
     TEST_ASSERT_TRUE(dev.writeCo2Filter(42).ok());
-    TEST_ASSERT_EQUAL_UINT64(1011830, bus.requestedUs);
-    TEST_ASSERT_EQUAL_UINT64(1011830,
+    TEST_ASSERT_EQUAL_UINT64(1358050, bus.requestedUs);
+    TEST_ASSERT_EQUAL_UINT64(1358050,
         requestedBound(cfg, OperationKind::CUSTOM_WRITE, cmd::CUSTOM_FILTER_CO2));
     TEST_ASSERT_EQUAL_UINT32(taskWaits ? 22 : 0, bus.taskDelayCalls);
     TEST_ASSERT_EQUAL_UINT32(taskWaits ? 22 : 0, bus.yieldCalls);
@@ -4324,18 +4306,18 @@ void test_requested_delay_compound_bounds_cover_executed_operations_and_failures
   struct Case { OperationKind kind; uint16_t target; uint32_t writes; uint32_t pointers;
                 uint32_t reads; uint32_t quietMs; };
   const Case cases[] = {
-      {OperationKind::CUSTOM_WRITE, cmd::CUSTOM_BUS_ADDRESS, 1, 1, 1, 150},
-      {OperationKind::CUSTOM_WRITE, cmd::CUSTOM_OPERATING_MODE, 1, 1, 1, 150},
-      {OperationKind::CUSTOM_WRITE, cmd::CUSTOM_CO2_INTERVAL_FACTOR, 1, 1, 1, 150},
-      {OperationKind::CUSTOM_WRITE, cmd::CUSTOM_FILTER_CO2, 1, 1, 1, 150},
-      {OperationKind::INTERVAL_WRITE, 0, 2, 1, 2, 300},
-      {OperationKind::CUSTOM_WRITE, cmd::CUSTOM_INTERVAL_L, 2, 2, 3, 300},
-      {OperationKind::CUSTOM_WRITE, cmd::CUSTOM_INTERVAL_H, 2, 2, 3, 300},
-      {OperationKind::CO2_ADJUSTMENT_WRITE, 0, 2, 3, 3, 300},
-      {OperationKind::PART_NAME_WRITE, 0, 16, 16, 16, 2400},
-      {OperationKind::AUTO_ADJUST_START, 0, 1, 2, 2, 150},
-      {OperationKind::CO2_ADJUSTMENT_READ, 0, 0, 2, 3, 0},
-      {OperationKind::CO2_CAL_POINTS_READ, 0, 0, 2, 5, 0},
+      {OperationKind::CUSTOM_WRITE, cmd::CUSTOM_BUS_ADDRESS, 1, 4, 4, 150},
+      {OperationKind::CUSTOM_WRITE, cmd::CUSTOM_OPERATING_MODE, 1, 2, 2, 150},
+      {OperationKind::CUSTOM_WRITE, cmd::CUSTOM_CO2_INTERVAL_FACTOR, 1, 2, 2, 150},
+      {OperationKind::CUSTOM_WRITE, cmd::CUSTOM_FILTER_CO2, 1, 2, 2, 150},
+      {OperationKind::INTERVAL_WRITE, 0, 2, 2, 4, 300},
+      {OperationKind::CUSTOM_WRITE, cmd::CUSTOM_INTERVAL_L, 2, 4, 6, 300},
+      {OperationKind::CUSTOM_WRITE, cmd::CUSTOM_INTERVAL_H, 2, 4, 6, 300},
+      {OperationKind::CO2_ADJUSTMENT_WRITE, 0, 2, 6, 6, 300},
+      {OperationKind::PART_NAME_WRITE, 0, 16, 32, 32, 2400},
+      {OperationKind::AUTO_ADJUST_START, 0, 1, 4, 4, 150},
+      {OperationKind::CO2_ADJUSTMENT_READ, 0, 0, 4, 6, 0},
+      {OperationKind::CO2_CAL_POINTS_READ, 0, 0, 4, 10, 0},
   };
   for (uint8_t profile : {0, 2}) {
     for (uint8_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
@@ -4344,6 +4326,7 @@ void test_requested_delay_compound_bounds_cover_executed_operations_and_failures
       Config cfg = bus.config(true);
       setRequestedDelayProfile(cfg, profile);
       cfg.readNackRetries = 3;
+      bus.fake.setDeviceAddress(cfg.deviceAddress);
       EE871::EE871 dev;
       TEST_ASSERT_TRUE(dev.begin(cfg).ok());
       const uint32_t pointersBefore = bus.fake.controlCount(0x50);
@@ -4425,8 +4408,10 @@ void test_requested_delay_lifecycle_bounds_include_reset_identity_and_capabiliti
     if (operation != 3) {
       for (uint8_t frame = 0; frame < 4; ++frame) bus.appendDefaultFrame(3);
       if (operation != 1) {
-        bus.appendDefaultFrame(4);
-        for (uint8_t frame = 0; frame < 3; ++frame) bus.appendDefaultFrame(3);
+        for (uint8_t pass = 0; pass < 2; ++pass) {
+          bus.appendDefaultFrame(4);
+          for (uint8_t frame = 0; frame < 3; ++frame) bus.appendDefaultFrame(3);
+        }
       }
     }
     if (operation == 0) bus.fake.releaseSdaAfterClockRises(9);
@@ -4438,12 +4423,12 @@ void test_requested_delay_lifecycle_bounds_include_reset_identity_and_capabiliti
     TEST_ASSERT_TRUE(st.ok());
     const OperationKind kinds[] = {OperationKind::BEGIN, OperationKind::PROBE,
                                    OperationKind::RECOVER, OperationKind::BUS_RESET};
-    const uint64_t expected[] = {4781990, 622440, 4781990, 3502110};
+    const uint64_t expected[] = {5439430, 622440, 5439430, 3502110};
     TEST_ASSERT_EQUAL_UINT64(expected[operation], bus.requestedUs);
     TEST_ASSERT_EQUAL_UINT64(expected[operation], requestedBound(cfg, kinds[operation]));
-    TEST_ASSERT_EQUAL_UINT32(operation == 0 || operation == 2 ? 1 : 0,
+    TEST_ASSERT_EQUAL_UINT32(operation == 0 || operation == 2 ? 2 : 0,
         bus.fake.controlCount(0x50) - pointersBefore);
-    TEST_ASSERT_EQUAL_UINT32(operation == 0 || operation == 2 ? 3 : 0,
+    TEST_ASSERT_EQUAL_UINT32(operation == 0 || operation == 2 ? 6 : 0,
         bus.fake.controlCount(0x51) - readsBefore);
   }
   for (uint8_t fault = 0; fault < 3; ++fault) {
@@ -4482,10 +4467,10 @@ void test_requested_delay_checked_sample_bound_covers_optional_error_detail_and_
       TEST_ASSERT_TRUE(result.valueValid);
       TEST_ASSERT_TRUE(result.statusValid);
       TEST_ASSERT_EQUAL(outcome == 1 || outcome == 2, result.errorCodeReadAttempted);
-      TEST_ASSERT_EQUAL_UINT32(outcome == 1 || outcome == 2 ? 1 : 0,
+      TEST_ASSERT_EQUAL_UINT32(outcome == 1 ? 2 : outcome == 2 ? 1 : 0,
           bus.fake.controlCount(0x50) - pointersBefore);
       TEST_ASSERT_LESS_OR_EQUAL_UINT64(requestedBound(cfg, OperationKind::CO2_CHECKED_SAMPLE), bus.requestedUs);
-      TEST_ASSERT_EQUAL_UINT64(1592540, requestedBound(cfg, OperationKind::CO2_CHECKED_SAMPLE));
+      TEST_ASSERT_EQUAL_UINT64(1938760, requestedBound(cfg, OperationKind::CO2_CHECKED_SAMPLE));
     }
   }
 }
@@ -4501,13 +4486,15 @@ void test_requested_delay_resync_bound_covers_no_targets_and_all_256_targets() {
   uint32_t readsBefore = bus.fake.controlCount(0x51);
   bus.record();
   TEST_ASSERT_TRUE(dev.resyncPersistentConfig().ok());
-  TEST_ASSERT_EQUAL_UINT32(4, bus.fake.controlCount(0x50) - pointersBefore);
-  TEST_ASSERT_EQUAL_UINT32(23, bus.fake.controlCount(0x51) - readsBefore);
-  TEST_ASSERT_EQUAL_UINT64(177120, bus.requestedUs);
+  TEST_ASSERT_EQUAL_UINT32(8, bus.fake.controlCount(0x50) - pointersBefore);
+  TEST_ASSERT_EQUAL_UINT32(46, bus.fake.controlCount(0x51) - readsBefore);
+  TEST_ASSERT_EQUAL_UINT64(354240, bus.requestedUs);
   TEST_ASSERT_LESS_OR_EQUAL_UINT64(requestedBound(cfg, OperationKind::PERSISTENT_RESYNC), bus.requestedUs);
 
   // Fail verification after each same-value write through the public API.
   // This retains every target while preserving valid support/baseline fields.
+  bus.fake.setMemory(5, 1);
+  bus.fake.setMemory(6, 8);
   for (uint16_t address = 0; address < 256; ++address) {
     const uint8_t target = static_cast<uint8_t>(address);
     bus.fake.corruptReadPecAfterNextWrite(target);
@@ -4518,16 +4505,16 @@ void test_requested_delay_resync_bound_covers_no_targets_and_all_256_targets() {
   const Status original = dev.persistentConfigDirtyError();
   const auto evidence = dev.getLastPersistentOperation();
   for (bool failLast : {true, false}) {
-    if (failLast) bus.fake.corruptNextCustomReadPec(255);
+    if (failLast) bus.fake.corruptNextCustomReadPec(255, 1);
     pointersBefore = bus.fake.controlCount(0x50);
     readsBefore = bus.fake.controlCount(0x51);
     bus.record();
     const Status st = dev.resyncPersistentConfig();
     TEST_ASSERT_EQUAL(!failLast, st.ok());
-    TEST_ASSERT_EQUAL_UINT32(265, bus.fake.controlCount(0x50) - pointersBefore);
-    TEST_ASSERT_EQUAL_UINT32(284, bus.fake.controlCount(0x51) - readsBefore);
-    TEST_ASSERT_EQUAL_UINT64(3948570, bus.requestedUs);
-    TEST_ASSERT_EQUAL_UINT64(94704890, requestedBound(cfg, OperationKind::PERSISTENT_RESYNC));
+    TEST_ASSERT_EQUAL_UINT32(534, bus.fake.controlCount(0x50) - pointersBefore);
+    TEST_ASSERT_EQUAL_UINT32(572, bus.fake.controlCount(0x51) - readsBefore);
+    TEST_ASSERT_EQUAL_UINT64(7954940, bus.requestedUs);
+    TEST_ASSERT_EQUAL_UINT64(190794660, requestedBound(cfg, OperationKind::PERSISTENT_RESYNC));
     TEST_ASSERT_LESS_OR_EQUAL_UINT64(requestedBound(cfg, OperationKind::PERSISTENT_RESYNC), bus.requestedUs);
     TEST_ASSERT_EQUAL(failLast, dev.persistentConfigDirty());
     if (failLast) assertSameStatus(original, dev.persistentConfigDirtyError());
@@ -4644,8 +4631,1240 @@ void test_legacy_config_aggregate_retains_original_member_bindings() {
   static_assert(legacy.delayMs == nullptr && legacy.yield == nullptr && legacy.longDelaySliceMs == 10);
 }
 
+static void assertPointerFrame(const FakeE2Transport::Frame& frame, uint8_t address, uint8_t pec) {
+  TEST_ASSERT_EQUAL_HEX8(0x50, frame.control);
+  TEST_ASSERT_EQUAL_HEX8(0, frame.address);
+  TEST_ASSERT_EQUAL_HEX8(address, frame.data);
+  TEST_ASSERT_EQUAL_HEX8(pec, frame.pec);
+  TEST_ASSERT_EQUAL_UINT8(36, frame.clocks);
+  TEST_ASSERT_TRUE(frame.stopUs > frame.stopRiseUs);
+}
+
+static void assertUnconfirmed(const Status& st, int32_t detail) {
+  assertSameStatus(Status::Error(Err::E2_ERROR, "Custom read not confirmed", detail), st);
+}
+
+// D04-001. A valid response PEC alone cannot identify the register.
+void test_dropped_pointer_cannot_authorize_offset_or_gain() {
+  for (bool gain : {false, true}) {
+    for (uint8_t skip = 0; skip < 2; ++skip) {
+      FakeE2Transport fake;
+      EE871::EE871 dev;
+      fake.setMemory(3, 0);
+      fake.setMemory(4, 8);
+      TEST_ASSERT_TRUE(beginFakeDevice(dev, fake).ok());
+      uint8_t value = 0;
+      TEST_ASSERT_TRUE(dev.customRead(3, value).ok());
+      TEST_ASSERT_EQUAL_UINT8(4, fake.pointer());
+      fake.clearFrames();
+      fake.dropPointerFrames(1, skip);
+      const Status st = gain ? dev.writeCo2Gain(0x1234) : dev.writeCo2Offset(0x1234);
+      assertUnconfirmed(st, skip ? 0x0308 : 0x0300);
+      TEST_ASSERT_EQUAL_UINT32(4, fake.frameCount);
+      assertPointerFrame(fake.frames[0], 3, 0x53);
+      assertPointerFrame(fake.frames[2], 3, 0x53);
+      TEST_ASSERT_EQUAL_UINT32(0, fake.controlCount(0x10));
+      const auto evidence = dev.getLastPersistentOperation();
+      TEST_ASSERT_EQUAL_HEX16(0, evidence.attemptedMask);
+      TEST_ASSERT_EQUAL_HEX16(0, evidence.possibleEffectMask);
+      TEST_ASSERT_FALSE(dev.persistentConfigDirty());
+      for (uint8_t i = 0x58; i <= 0x5B; ++i) TEST_ASSERT_EQUAL_UINT8(0, fake.memory(i));
+      TEST_ASSERT_EQUAL_UINT32(0, dev.totalFailures());
+      TEST_ASSERT_TRUE((gain ? dev.writeCo2Gain(1) : dev.writeCo2Offset(1)).code == Err::NOT_SUPPORTED);
+      TEST_ASSERT_EQUAL_UINT32(0, fake.controlCount(0x10));
+      fake.setMemory(3, 8);
+      TEST_ASSERT_TRUE((gain ? dev.writeCo2Gain(1) : dev.writeCo2Offset(1)).ok());
+      TEST_ASSERT_EQUAL_UINT32(2, fake.controlCount(0x10));
+    }
+  }
+}
+
+void test_custom_block_and_interval_require_two_matching_passes() {
+  for (uint8_t skip = 0; skip < 2; ++skip) {
+    FakeE2Transport fake;
+    EE871::EE871 dev;
+    TEST_ASSERT_TRUE(beginFakeDevice(dev, fake).ok());
+    fake.setMemory(0xC6, 0x23);
+    fake.setMemory(0xC7, 1);
+    fake.setMemory(0xC8, 0x23);
+    fake.setMemory(0xC9, 2);
+    uint8_t data[2] = {};
+    fake.clearFrames();
+    TEST_ASSERT_TRUE(dev.customRead(0xC6, data, 2).ok());
+    TEST_ASSERT_EQUAL_UINT32(6, fake.frameCount);
+    for (size_t start : {0U, 3U}) {
+      assertPointerFrame(fake.frames[start], 0xC6, 0x16);
+      TEST_ASSERT_EQUAL_HEX8(0x51, fake.frames[start + 1].control);
+      TEST_ASSERT_EQUAL_HEX8(0x51, fake.frames[start + 2].control);
+    }
+    fake.dropPointerFrames(1, skip);
+    assertUnconfirmed(dev.customRead(0xC6, data, 2), skip ? 0xC702 : 0xC701);
+    TEST_ASSERT_TRUE(dev.setCustomPointer(0xC8).ok());
+    fake.dropPointerFrames(1, skip);
+    uint16_t interval = 0xFFFF;
+    assertUnconfirmed(dev.readMeasurementInterval(interval), skip ? 0xC702 : 0xC701);
+    TEST_ASSERT_EQUAL_HEX16(0xFFFF, interval);
+    TEST_ASSERT_TRUE(dev.setCustomPointer(0xC8).ok());
+    fake.dropPointerFrames(1, skip);
+    assertUnconfirmed(dev.customRead(0xC7, data[0]), skip ? 0xC723 : 0xC701);
+    TEST_ASSERT_TRUE(dev.setCustomPointer(0xC8).ok());
+    fake.dropPointerFrames(1, skip);
+    assertUnconfirmed(dev.customWrite(0xC6, 0x34), skip ? 0xC723 : 0xC701);
+    TEST_ASSERT_EQUAL_UINT32(0, fake.controlCount(0x10));
+    TEST_ASSERT_EQUAL_HEX16(1, dev.getLastPersistentOperation().requestedValidMask);
+    TEST_ASSERT_EQUAL_UINT32(0, dev.totalFailures());
+  }
+}
+
+void test_dropped_readback_pointer_never_verifies_an_unconfirmed_byte() {
+  for (uint8_t skip = 0; skip < 2; ++skip) {
+    FakeE2Transport fake;
+    EE871::EE871 dev;
+    TEST_ASSERT_TRUE(beginFakeDevice(dev, fake).ok());
+    // The write itself moves the old pointer to D4h.
+    fake.setMemory(0xD4, 42);
+    TEST_ASSERT_TRUE(dev.setCustomPointer(0xD3).ok());
+    fake.dropNextWriteCommitToAddress(0xD3);
+    fake.dropPointerFrames(1, skip);
+    const Status st = dev.writeCo2Filter(42);
+    assertUnconfirmed(st, skip ? 0xD32A : 0xD300);
+    const auto evidence = dev.getLastPersistentOperation();
+    TEST_ASSERT_TRUE(evidence.effect() == PersistentEffect::ACKNOWLEDGED);
+    TEST_ASSERT_EQUAL_HEX16(0, evidence.observedValidMask);
+    TEST_ASSERT_EQUAL_HEX16(0, evidence.matchedMask);
+    assertDirtyWithOriginalError(dev, st);
+    TEST_ASSERT_EQUAL_UINT32(0, dev.totalFailures());
+    fake.setMemory(0xC8, 0xBC);
+    fake.setMemory(0xC9, 3);
+    TEST_ASSERT_TRUE(dev.setCustomPointer(0xC6).ok());
+    fake.dropPointerFrames(1, skip);
+    assertUnconfirmed(dev.writeMeasurementInterval(700), skip ? 0xC703 : 0xC702);
+    TEST_ASSERT_EQUAL_HEX16(1, dev.getLastPersistentOperation().observedValidMask);
+    TEST_ASSERT_EQUAL_HEX16(1, dev.getLastPersistentOperation().matchedMask);
+    assertDirtyWithOriginalError(dev, st);
+    // Neither byte has confirmation if the first pass ends with a bad PEC.
+    fake.corruptReadPecAfterNextWrite(0xC7);
+    TEST_ASSERT_TRUE(dev.writeMeasurementInterval(700).code == Err::PEC_MISMATCH);
+    TEST_ASSERT_EQUAL_HEX16(0, dev.getLastPersistentOperation().observedValidMask);
+    TEST_ASSERT_EQUAL_HEX16(0, dev.getLastPersistentOperation().matchedMask);
+    assertDirtyWithOriginalError(dev, st);
+  }
+}
+
+void test_dropped_feature_pointer_fails_startup_and_recovery_closed() {
+  for (uint8_t skip = 0; skip < 2; ++skip) {
+    FakeE2Transport fake;
+    EE871::EE871 dev;
+    fake.dropPointerFrames(1, skip);
+    assertUnconfirmed(beginFakeDevice(dev, fake), skip ? 0x0700 : 0x07F7);
+    TEST_ASSERT_FALSE(dev.isInitialized());
+    TEST_ASSERT_FALSE(dev.hasSerialNumber());
+    TEST_ASSERT_TRUE(beginFakeDevice(dev, fake).ok());
+    TEST_ASSERT_EQUAL_UINT32(0, dev.totalSuccess());
+    fake.dropPointerFrames(1, skip);
+    assertUnconfirmed(dev.recover(), skip ? 0x0700 : 0x07F7);
+    TEST_ASSERT_TRUE(dev.state() == DriverState::OFFLINE);
+    TEST_ASSERT_FALSE(dev.hasSerialNumber());
+    TEST_ASSERT_FALSE(dev.hasAutoAdjust());
+    TEST_ASSERT_EQUAL_UINT32(1, dev.totalFailures());
+    TEST_ASSERT_EQUAL_UINT32(0, dev.totalSuccess());
+  }
+}
+
+void test_checked_error_code_requires_matching_pointer_reads() {
+  for (uint8_t skip = 0; skip < 2; ++skip) {
+    FakeE2Transport fake;
+    EE871::EE871 dev;
+    TEST_ASSERT_TRUE(beginFakeDevice(dev, fake).ok());
+    fake.setStatus(8);
+    fake.setMemory(0xC1, 200);
+    fake.dropPointerFrames(1, skip);
+    Co2ReadResult out;
+    // The code can also change by itself, so the error of the sensor stays the first one.
+    const Status st = dev.readCo2FastSample(out);
+    TEST_ASSERT_TRUE(st.code == Err::CO2_SENSOR_ERROR);
+    TEST_ASSERT_EQUAL_INT32(8, st.detail);
+    assertUnconfirmed(out.errorCodeReadStatus, skip ? 0xC100 : 0xC1C8);
+    TEST_ASSERT_TRUE(out.valueValid && out.statusValid && out.co2Error);
+    TEST_ASSERT_TRUE(out.errorCodeReadAttempted);
+    TEST_ASSERT_FALSE(out.errorCodeValid || out.ppmValid);
+    TEST_ASSERT_EQUAL_UINT32(7, dev.totalSuccess());
+    TEST_ASSERT_EQUAL_UINT32(0, dev.totalFailures());
+  }
+}
+
+// D04-002
+void test_stop_requires_clock_high_on_both_sides_of_sda_rise() {
+  using Fault = FakeE2Transport::StopFault;
+  for (Fault when : {Fault::FIRST_HOLD, Fault::UNTIL_RISE, Fault::SDA_RISE}) {
+    const uint8_t cases[] = {0x71, 0x50, 0x10};
+    for (uint8_t control : cases) {
+      FakeE2Transport fake;
+      EE871::EE871 dev;
+      TEST_ASSERT_TRUE(beginFakeDevice(dev, fake).ok());
+      fake.holdClockAtStop(control, when);
+      Co2ReadResult out;
+      const Status st = control == 0x71 ? dev.readCo2FastSample(out)
+                        : control == 0x50 ? dev.setCustomPointer(2) : dev.customWrite(0xD3, 42);
+      assertSameStatus(Status::Error(Err::BUS_STUCK, "SCL fell during STOP"), st);
+      TEST_ASSERT_TRUE(fake.masterSdaReleased() && fake.masterSclReleased());
+      TEST_ASSERT_EQUAL_UINT32(1, dev.totalFailures());
+      TEST_ASSERT_TRUE(dev.state() == DriverState::DEGRADED);
+      if (control == 0x71) {
+        TEST_ASSERT_TRUE(out.valueValid);
+        TEST_ASSERT_EQUAL_UINT16(600, out.ppm);
+        TEST_ASSERT_FALSE(out.ppmValid || out.statusValid);
+      }
+      if (control == 0x10) {
+        assertDirtyWithOriginalError(dev, st);
+        TEST_ASSERT_EQUAL_HEX16(1, dev.getLastPersistentOperation().acknowledgedMask);
+      }
+    }
+  }
+  FakeE2Transport fake;
+  EE871::EE871 dev;
+  TEST_ASSERT_TRUE(beginFakeDevice(dev, fake).ok());
+  fake.setCorruptReadPec(true);
+  fake.holdClockAtStop(0x71, Fault::FIRST_HOLD);
+  uint8_t raw = 0;
+  TEST_ASSERT_TRUE(dev.readStatus(raw).code == Err::PEC_MISMATCH);
+  TEST_ASSERT_TRUE(fake.masterSdaReleased() && fake.masterSclReleased());
+  fake.setCorruptReadPec(false);
+  fake.setHoldSclLow(false);
+  fake.holdClockAtStop(0x10, Fault::LAST_HOLD);
+  TEST_ASSERT_TRUE(dev.customWrite(0xD3, 42).code == Err::TIMEOUT); // Next START.
+  TEST_ASSERT_EQUAL_UINT32(1, dev.getLastPersistentOperation().acknowledgedMask);
+  TEST_ASSERT_TRUE(dev.persistentConfigDirty());
+}
+
+// D04-003
+void test_consecutive_value_and_pointer_frames_meet_clock_high_minimum() {
+  struct Profile { uint16_t start, stop, high; };
+  for (Profile p : {Profile{4, 4, 112}, {4, 45, 194}, {4, 46, 196}, {100, 100, 400}}) {
+    FakeE2Transport fake;
+    EE871::EE871 dev;
+    Config cfg = fake.makeConfig();
+    cfg.startHoldUs = p.start;
+    cfg.stopHoldUs = p.stop;
+    TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+    for (bool custom : {false, true}) {
+      fake.clearFrames();
+      fake.resetElapsed();
+      uint16_t ppm = 0;
+      uint8_t data = 0;
+      TEST_ASSERT_TRUE((custom ? dev.customRead(2, data) : dev.readCo2Fast(ppm)).ok());
+      TEST_ASSERT_EQUAL_UINT32(custom ? 4 : 2, fake.frameCount);
+      for (size_t i = 1; i < fake.frameCount; ++i) {
+        const auto& prev = fake.frames[i - 1];
+        const auto& next = fake.frames[i];
+        TEST_ASSERT_EQUAL_UINT32(p.stop, prev.stopUs - prev.stopRiseUs);
+        TEST_ASSERT_EQUAL_UINT32(p.start, next.firstFallUs - next.startUs);
+        TEST_ASSERT_EQUAL_UINT32(p.high, next.firstFallUs - prev.stopRiseUs);
+        TEST_ASSERT_TRUE(next.firstFallUs - prev.stopRiseUs >= 100);
+      }
+      const uint64_t bound = custom ? requestedBound(cfg, OperationKind::CUSTOM_READ, 2)
+                                    : requestedBound(cfg, OperationKind::CO2_PAIR_READ);
+      TEST_ASSERT_LESS_OR_EQUAL_UINT64(bound, fake.elapsedUs());
+    }
+  }
+}
+
+// D04-004
+void test_reserved_availability_rejected_across_identity_paths() {
+  const uint8_t cases[] = {0xFF, 0x18, 0x28, 0x48, 0x88};
+  for (uint8_t bits : cases) {
+    FakeE2Transport fake;
+    EE871::EE871 dev;
+    fake.setAvailableMeasurements(bits);
+    TEST_ASSERT_TRUE(beginFakeDevice(dev, fake).code == Err::NOT_SUPPORTED);
+    TEST_ASSERT_EQUAL_UINT32(4, fake.frameCount);
+    TEST_ASSERT_EQUAL_HEX8(0x31, fake.frames[3].control);
+    TEST_ASSERT_EQUAL_HEX8(bits, fake.frames[3].data);
+    if (bits == 0xFF) TEST_ASSERT_EQUAL_HEX8(0x30, fake.frames[3].pec);
+    TEST_ASSERT_FALSE(dev.isInitialized() || dev.hasSerialNumber());
+    fake.setAvailableMeasurements(0x0F);
+    TEST_ASSERT_TRUE(beginFakeDevice(dev, fake).ok());
+    TEST_ASSERT_TRUE(dev.probe().ok());
+    TEST_ASSERT_TRUE(dev.recover().ok());
+    fake.setAvailableMeasurements(bits);
+    TEST_ASSERT_TRUE(dev.probe().code == Err::NOT_SUPPORTED);
+    TEST_ASSERT_TRUE(dev.hasSerialNumber() && dev.hasAutoAdjust());
+    TEST_ASSERT_TRUE(dev.state() == DriverState::READY);
+    TEST_ASSERT_EQUAL_UINT32(0, dev.totalFailures());
+    TEST_ASSERT_EQUAL_UINT32(1, dev.totalSuccess());
+    TEST_ASSERT_TRUE(dev.recover().code == Err::NOT_SUPPORTED);
+    TEST_ASSERT_TRUE(dev.state() == DriverState::OFFLINE);
+    TEST_ASSERT_FALSE(dev.hasSerialNumber() || dev.hasAutoAdjust());
+  }
+}
+
+// D04-005
+void test_checked_samples_reject_reserved_status_before_decoding_error() {
+  for (bool average : {false, true}) {
+    FakeE2Transport fake;
+    EE871::EE871 dev;
+    TEST_ASSERT_TRUE(beginFakeDevice(dev, fake).ok());
+    const uint8_t cases[] = {0x55, 0xFF, 0x10, 0x20, 0x40, 0x88};
+    for (uint8_t bits : cases) {
+      fake.setStatus(bits);
+      uint8_t raw = 0;
+      TEST_ASSERT_TRUE(dev.readStatus(raw).ok());
+      TEST_ASSERT_EQUAL_HEX8(bits, raw);
+      fake.clearFrames();
+      Co2ReadResult out;
+      assertSameStatus(Status::Error(Err::OUT_OF_RANGE, "Invalid status bits", bits),
+                       readCheckedSample(dev, average, out));
+      TEST_ASSERT_TRUE(out.valueValid && out.statusValid && out.statusReadStatus.ok());
+      TEST_ASSERT_EQUAL_UINT16(average ? 650 : 600, out.ppm);
+      TEST_ASSERT_EQUAL_HEX8(bits, out.statusByte);
+      TEST_ASSERT_FALSE(out.ppmValid || out.co2Error || out.errorCodeReadAttempted || out.errorCodeValid);
+      TEST_ASSERT_EQUAL_UINT32(3, fake.frameCount);
+      TEST_ASSERT_EQUAL_HEX8(0x71, fake.frames[2].control);
+      if (bits == 0x55) TEST_ASSERT_EQUAL_HEX8(0xC6, fake.frames[2].pec);
+      TEST_ASSERT_EQUAL_UINT32(0, dev.totalFailures());
+    }
+    fake.setStatus(7);
+    Co2ReadResult out;
+    TEST_ASSERT_TRUE(readCheckedSample(dev, average, out).ok() && out.ppmValid);
+  }
+}
+
+// D04-006
+void test_specific_interval_read_requires_support_but_raw_diagnostics_remain() {
+  FakeE2Transport fake;
+  EE871::EE871 dev;
+  int8_t factor = 12;
+  TEST_ASSERT_TRUE(dev.readCo2IntervalFactor(factor).code == Err::NOT_INITIALIZED);
+  fake.setMemory(7, 0x93);
+  TEST_ASSERT_TRUE(beginFakeDevice(dev, fake).ok());
+  const uint8_t cases[] = {0x55, 0xFF, 2};
+  for (uint8_t value : cases) {
+    fake.setMemory(0xCB, value);
+    fake.resetElapsed();
+    TEST_ASSERT_TRUE(dev.readCo2IntervalFactor(factor).code == Err::NOT_SUPPORTED);
+    TEST_ASSERT_EQUAL_UINT32(0, fake.elapsedUs());
+    TEST_ASSERT_EQUAL_INT8(12, factor);
+    uint8_t raw = 0;
+    TEST_ASSERT_TRUE(dev.customRead(0xCB, raw).ok());
+    TEST_ASSERT_EQUAL_HEX8(value, raw);
+  }
+  fake.setMemory(7, 0xB3);
+  TEST_ASSERT_TRUE(dev.recover().ok());
+  for (int expected : {-128, -1, 0, 85, 127}) {
+    fake.setMemory(0xCB, static_cast<uint8_t>(expected));
+    TEST_ASSERT_TRUE(dev.readCo2IntervalFactor(factor).ok());
+    TEST_ASSERT_EQUAL_INT8(expected, factor);
+  }
+}
+
+// D04-007, D04-012. A second pending register must survive each failed pass.
+static void checkPendingSupport(uint8_t target, uint8_t support, uint8_t enabled, uint8_t lost) {
+  FakeE2Transport fake;
+  EE871::EE871 dev;
+  fake.setMemory(5, 1);
+  fake.setMemory(6, 8);
+  TEST_ASSERT_TRUE(beginFakeDevice(dev, fake).ok());
+  fake.corruptReadPecAfterNextWrite(target);
+  const Status first = target == 0xCB ? dev.writeCo2IntervalFactor(-2) : dev.customWrite(target, 6);
+  TEST_ASSERT_TRUE(first.code == Err::PEC_MISMATCH);
+  fake.corruptReadPecAfterNextWrite(0xD3);
+  TEST_ASSERT_TRUE(dev.writeCo2Filter(42).code == Err::PEC_MISMATCH);
+  fake.setMemory(support, lost);
+  TEST_ASSERT_TRUE(dev.recover().ok());
+  TEST_ASSERT_TRUE(dev.resyncPersistentConfig().code == Err::NOT_SUPPORTED);
+  assertDirtyWithOriginalError(dev, first);
+  fake.setMemory(support, enabled);
+  TEST_ASSERT_TRUE(dev.recover().ok());
+  for (uint8_t pending : {target, uint8_t{0xD3}}) {
+    fake.corruptNextCustomReadPec(pending);
+    TEST_ASSERT_TRUE(dev.resyncPersistentConfig().code == Err::PEC_MISMATCH);
+    assertDirtyWithOriginalError(dev, first);
+  }
+  TEST_ASSERT_TRUE(dev.resyncPersistentConfig().ok());
+  TEST_ASSERT_FALSE(dev.persistentConfigDirty());
+  TEST_ASSERT_TRUE(dev.persistentConfigDirtyError().ok());
+}
+
+void test_resync_requires_current_factor_support() {
+  checkPendingSupport(0xCB, 7, 0xF7, 0xD7);
+}
+
+void test_resync_requires_valid_support_for_each_pending_date_byte() {
+  const uint8_t cases[] = {0x80, 0x81, 0x82, 0x8C, 0x8D, 0x8E};
+  for (uint8_t address : cases) {
+    const bool global = address < 0x8C;
+    checkPendingSupport(address, global ? 5 : 6, global ? 1 : 8, global ? 0 : 7);
+    checkPendingSupport(address, global ? 5 : 6, global ? 1 : 8, global ? 3 : 0x18);
+  }
+}
+
+void test_resync_checks_each_pending_date_support_once_only_when_needed() {
+  FakeE2Transport fake;
+  fake.setMemory(3, 0);
+  fake.setMemory(7, 0x10);
+  fake.setMemory(5, 1);
+  fake.setMemory(6, 8);
+  EE871::EE871 dev;
+  TEST_ASSERT_TRUE(beginFakeDevice(dev, fake).ok());
+  for (uint8_t mask = 0; mask < 4; ++mask) {
+    const uint8_t cases[] = {0x80, 0x82, 0x8C, 0x8E};
+    for (uint8_t target : cases) {
+      if ((mask & (target < 0x8C ? 1 : 2)) == 0) continue;
+      fake.corruptReadPecAfterNextWrite(target);
+      TEST_ASSERT_TRUE(dev.customWrite(target, 1).code == Err::PEC_MISMATCH);
+    }
+    fake.clearFrames();
+    TEST_ASSERT_TRUE(dev.resyncPersistentConfig().ok());
+    unsigned global = 0, co2 = 0;
+    for (size_t i = 0; i < fake.frameCount; ++i) {
+      if (fake.frames[i].control != 0x50) continue;
+      if (fake.frames[i].data == 5) ++global;
+      if (fake.frames[i].data == 6) ++co2;
+    }
+    TEST_ASSERT_EQUAL_UINT32((mask & 1) ? 2 : 0, global);
+    TEST_ASSERT_EQUAL_UINT32((mask & 2) ? 2 : 0, co2);
+  }
+}
+
+// D04-008
+void test_recovery_failure_streak_is_independent_of_offline_latch() {
+  const uint8_t cases[] = {1, 5, 255};
+  for (uint8_t threshold : cases) {
+    FakeE2Transport fake;
+    EE871::EE871 dev;
+    TEST_ASSERT_TRUE(beginFakeDevice(dev, fake, threshold).ok());
+    fake.setDevicePresent(false);
+    for (uint16_t attempt = 1; attempt <= 257; ++attempt) {
+      TEST_ASSERT_TRUE(dev.recover().code == Err::NACK);
+      const auto snap = dev.getSettings();
+      TEST_ASSERT_TRUE(snap.state == DriverState::OFFLINE);
+      TEST_ASSERT_EQUAL_UINT8(0, snap.operatingFunctions | snap.operatingModeSupport | snap.specialFeatures);
+      TEST_ASSERT_EQUAL_UINT32(attempt, snap.totalFailures);
+      TEST_ASSERT_EQUAL_UINT8(attempt > 255 ? 255 : attempt, snap.consecutiveFailures);
+    }
+    fake.setDevicePresent(true);
+    TEST_ASSERT_TRUE(dev.recover().ok());
+    TEST_ASSERT_EQUAL_UINT8(0, dev.consecutiveFailures());
+    TEST_ASSERT_TRUE(dev.state() == DriverState::READY);
+    TEST_ASSERT_EQUAL_UINT32(257, dev.totalFailures());
+  }
+}
+
+// D04-013
+void test_read_ack_levels_and_release_on_clocks_18_and_27() {
+  FakeE2Transport fake;
+  EE871::EE871 dev;
+  TEST_ASSERT_TRUE(beginFakeDevice(dev, fake).ok());
+  fake.clearFrames();
+  fake.setStatus(8);
+  uint8_t status = 0;
+  TEST_ASSERT_TRUE(dev.readStatus(status).ok());
+  TEST_ASSERT_EQUAL_UINT32(1, fake.frameCount);
+  const auto& frame = fake.frames[0];
+  TEST_ASSERT_EQUAL_HEX8(0x71, frame.control);
+  TEST_ASSERT_EQUAL_HEX8(8, frame.data);
+  TEST_ASSERT_EQUAL_HEX8(0x79, frame.pec);
+  TEST_ASSERT_EQUAL_UINT8(18, frame.dataAckClock);
+  TEST_ASSERT_EQUAL_UINT8(27, frame.pecAckClock);
+  TEST_ASSERT_EQUAL_UINT32(5880, frame.stopRiseUs - frame.firstFallUs);
+  TEST_ASSERT_FALSE(frame.dataAckHigh);
+  TEST_ASSERT_TRUE(frame.pecAckHigh);
+  TEST_ASSERT_TRUE(frame.releasedAfterData && frame.releasedAfterPec);
+  TEST_ASSERT_EQUAL_UINT32(4, frame.stopUs - frame.stopRiseUs);
+  TEST_ASSERT_TRUE(fake.masterSclReleased() && fake.masterSdaReleased());
+}
+
+// D04-014. Both nodes see the same physical clock edges, including reset.
+// Each slave can keep the wired-AND clock low after the master releases it.
+struct SharedE2Bus {
+  FakeE2Transport nodes[2];
+  Config hal[2] = {nodes[0].makeConfig(), nodes[1].makeConfig()};
+  bool released = true;
+  uint32_t holdUs[2] = {};
+  void driveClock() {
+    const bool high = released && holdUs[0] == 0 && holdUs[1] == 0;
+    for (auto& h : hal) h.setScl(high, h.busUser);
+  }
+  Config config(uint8_t address) {
+    Config cfg = hal[0];
+    cfg.deviceAddress = address;
+    cfg.busUser = this;
+    cfg.setScl = [](bool level, void* user) {
+      auto& bus = *static_cast<SharedE2Bus*>(user);
+      bus.released = level;
+      bus.driveClock();
+    };
+    cfg.setSda = [](bool level, void* user) {
+      for (auto& h : static_cast<SharedE2Bus*>(user)->hal) h.setSda(level, h.busUser);
+    };
+    cfg.readScl = [](void* user) {
+      auto* h = static_cast<SharedE2Bus*>(user)->hal;
+      return h[0].readScl(h[0].busUser) && h[1].readScl(h[1].busUser);
+    };
+    cfg.readSda = [](void* user) {
+      auto* h = static_cast<SharedE2Bus*>(user)->hal;
+      return h[0].readSda(h[0].busUser) && h[1].readSda(h[1].busUser);
+    };
+    cfg.delayUs = [](uint32_t us, void* user) {
+      auto& bus = *static_cast<SharedE2Bus*>(user);
+      for (auto& h : bus.hal) h.delayUs(us, h.busUser);
+      for (auto& hold : bus.holdUs) hold = hold > us ? hold - us : 0;
+      bus.driveClock();
+    };
+    return cfg;
+  }
+};
+
+void test_two_addressed_probes_share_lines_but_keep_independent_state() {
+  SharedE2Bus bus;
+  auto& a = bus.nodes[0];
+  auto& b = bus.nodes[1];
+  a.setDeviceAddress(0);
+  b.setDeviceAddress(7);
+  EE871::EE871 first, second;
+  TEST_ASSERT_TRUE(first.begin(bus.config(0)).ok());
+  TEST_ASSERT_TRUE(second.begin(bus.config(7)).ok());
+  a.setMv3(0x1234);
+  b.setMv3(0xABCD);
+  uint8_t raw = 0;
+  TEST_ASSERT_TRUE(first.readControlByte(0xC, raw).ok());
+  TEST_ASSERT_EQUAL_HEX8(0x34, raw);
+  a.setMv3(0x5678);
+  uint16_t ppm = 0;
+  TEST_ASSERT_TRUE(second.readCo2Fast(ppm).ok());
+  TEST_ASSERT_EQUAL_HEX16(0xABCD, ppm);
+  TEST_ASSERT_TRUE(first.readControlByte(0xD, raw).ok());
+  TEST_ASSERT_EQUAL_HEX8(0x12, raw);
+  TEST_ASSERT_EQUAL_UINT32(1, a.controlCount(0xCF));
+  a.setMemory(2, 4);
+  b.setMemory(2, 9);
+  TEST_ASSERT_TRUE(first.setCustomPointer(2).ok());
+  TEST_ASSERT_TRUE(second.customRead(2, raw).ok());
+  TEST_ASSERT_EQUAL_UINT8(9, raw);
+  TEST_ASSERT_EQUAL_UINT8(2, a.pointer());
+  TEST_ASSERT_EQUAL_UINT8(3, b.pointer());
+  TEST_ASSERT_TRUE(first.readControlByte(5, raw).ok());
+  TEST_ASSERT_EQUAL_UINT8(4, raw);
+  a.corruptReadPecAfterNextWrite(0xD3);
+  const Status firstError = first.writeCo2Filter(21);
+  TEST_ASSERT_TRUE(firstError.code == Err::PEC_MISMATCH);
+  TEST_ASSERT_TRUE(second.writeCo2Filter(42).ok());
+  TEST_ASSERT_EQUAL_UINT8(21, a.memory(0xD3));
+  TEST_ASSERT_EQUAL_UINT8(42, b.memory(0xD3));
+  TEST_ASSERT_EQUAL_UINT32(1, a.controlCount(0x1E));
+  TEST_ASSERT_FALSE(second.persistentConfigDirty());
+  TEST_ASSERT_EQUAL_UINT32(0, second.totalFailures());
+  b.setDevicePresent(false);
+  TEST_ASSERT_TRUE(second.readStatus(raw).code == Err::NACK);
+  TEST_ASSERT_TRUE(first.readCo2Fast(ppm).ok());
+  TEST_ASSERT_EQUAL_HEX16(0x5678, ppm);
+  TEST_ASSERT_TRUE(second.state() == DriverState::DEGRADED);
+  b.setDevicePresent(true);
+  const uint32_t beforeStretch = a.elapsedUs();
+  bus.holdUs[1] = 15;
+  TEST_ASSERT_TRUE(first.readStatus(raw).ok());
+  TEST_ASSERT_EQUAL_UINT32(6007, a.elapsedUs() - beforeStretch);
+  TEST_ASSERT_EQUAL_UINT32(a.elapsedUs(), b.elapsedUs());
+  bus.holdUs[0] = 150000; // Model pending flash on the other node.
+  TEST_ASSERT_TRUE(second.readStatus(raw).code == Err::TIMEOUT);
+  TEST_ASSERT_EQUAL_UINT32(2, second.totalFailures());
+  TEST_ASSERT_TRUE(first.state() == DriverState::READY);
+  const uint32_t risesA = a.clockRises;
+  const uint32_t risesB = b.clockRises;
+  TEST_ASSERT_TRUE(second.recover().ok());
+  // Nine reset clocks and STOP, ten reads and two pointer frames with STOPs.
+  TEST_ASSERT_EQUAL_UINT32(364, a.clockRises - risesA);
+  TEST_ASSERT_EQUAL_UINT32(364, b.clockRises - risesB);
+  TEST_ASSERT_TRUE(second.state() == DriverState::READY);
+  TEST_ASSERT_EQUAL_UINT32(1, first.totalFailures());
+  assertDirtyWithOriginalError(first, firstError);
+  TEST_ASSERT_TRUE(first.resyncPersistentConfig().ok());
+  TEST_ASSERT_FALSE(first.persistentConfigDirty());
+  TEST_ASSERT_EQUAL_UINT8(42, b.memory(0xD3));
+}
+
+// D04-015
+void test_e2_spec_version_address_frames_and_failures() {
+  FakeE2Transport fake;
+  EE871::EE871 dev;
+  uint8_t version = 0;
+  TEST_ASSERT_TRUE(dev.readE2SpecVersion(version).code == Err::NOT_INITIALIZED);
+  fake.setMemory(1, 12);
+  fake.setMemory(2, 4);
+  TEST_ASSERT_TRUE(beginFakeDevice(dev, fake, 4).ok());
+  fake.clearFrames();
+  TEST_ASSERT_TRUE(dev.readE2SpecVersion(version).ok());
+  TEST_ASSERT_EQUAL_UINT8(4, version);
+  TEST_ASSERT_EQUAL_UINT32(4, fake.frameCount);
+  for (size_t start : {0U, 2U}) {
+    assertPointerFrame(fake.frames[start], 2, 0x52);
+    TEST_ASSERT_EQUAL_HEX8(0x51, fake.frames[start + 1].control);
+    TEST_ASSERT_EQUAL_HEX8(4, fake.frames[start + 1].data);
+    TEST_ASSERT_EQUAL_HEX8(0x55, fake.frames[start + 1].pec);
+  }
+  fake.setDevicePresent(false);
+  TEST_ASSERT_TRUE(dev.readE2SpecVersion(version).code == Err::NACK);
+  fake.setDevicePresent(true);
+  fake.nackNextPointer();
+  TEST_ASSERT_TRUE(dev.readE2SpecVersion(version).code == Err::NACK);
+  fake.setHoldSclLow(true);
+  TEST_ASSERT_TRUE(dev.readE2SpecVersion(version).code == Err::TIMEOUT);
+  fake.setHoldSclLow(false);
+  fake.corruptNextCustomReadPec(2);
+  TEST_ASSERT_TRUE(dev.readE2SpecVersion(version).code == Err::PEC_MISMATCH);
+  TEST_ASSERT_TRUE(dev.state() == DriverState::DEGRADED);
+  fake.setDevicePresent(false);
+  for (unsigned i = 0; i < 3; ++i) TEST_ASSERT_TRUE(dev.readE2SpecVersion(version).code == Err::NACK);
+  TEST_ASSERT_TRUE(dev.state() == DriverState::OFFLINE);
+  TEST_ASSERT_EQUAL_UINT8(4, version);
+  fake.setDevicePresent(true);
+  fake.setMemory(2, 5);
+  TEST_ASSERT_TRUE(dev.readE2SpecVersion(version).ok());
+  TEST_ASSERT_EQUAL_UINT8(5, version);
+}
+
+// D04-016
+void test_serial_number_exact_payload_guards_and_failures() {
+  FakeE2Transport fake;
+  EE871::EE871 dev;
+  const uint8_t serial[] = {7, 0, 255, 18, 19, 20, 2, 8, 77, 45, 99, 100, 101, 109, 110, 211};
+  for (uint8_t i = 0; i < 16; ++i) fake.setMemory(0xA0 + i, serial[i]);
+  uint8_t buf[18] = {};
+  buf[0] = 0x55;
+  buf[17] = 0xAA;
+  TEST_ASSERT_TRUE(beginFakeDevice(dev, fake).ok());
+  fake.resetElapsed();
+  TEST_ASSERT_TRUE(dev.readSerialNumber(nullptr).code == Err::INVALID_PARAM);
+  TEST_ASSERT_EQUAL_UINT32(0, fake.elapsedUs());
+  fake.clearFrames();
+  TEST_ASSERT_TRUE(dev.readSerialNumber(buf + 1).ok());
+  TEST_ASSERT_EQUAL_UINT8_ARRAY(serial, buf + 1, 16);
+  TEST_ASSERT_EQUAL_HEX8(0x55, buf[0]);
+  TEST_ASSERT_EQUAL_HEX8(0xAA, buf[17]);
+  TEST_ASSERT_EQUAL_UINT32(34, fake.frameCount);
+  for (size_t start : {0U, 17U}) {
+    assertPointerFrame(fake.frames[start], 0xA0, 0xF0);
+    for (uint8_t i = 1; i <= 16; ++i) TEST_ASSERT_EQUAL_HEX8(0x51, fake.frames[start + i].control);
+  }
+  fake.setDevicePresent(false);
+  TEST_ASSERT_TRUE(dev.readSerialNumber(buf + 1).code == Err::NACK);
+  fake.setDevicePresent(true);
+  fake.nackNextPointer();
+  TEST_ASSERT_TRUE(dev.readSerialNumber(buf + 1).code == Err::NACK);
+  fake.corruptNextCustomReadPec(0xAF, 1);
+  TEST_ASSERT_TRUE(dev.readSerialNumber(buf + 1).code == Err::PEC_MISMATCH);
+  TEST_ASSERT_EQUAL_HEX8(0x55, buf[0]);
+  TEST_ASSERT_EQUAL_HEX8(0xAA, buf[17]);
+  fake.setMemory(7, 0xF6);
+  TEST_ASSERT_TRUE(dev.recover().ok());
+  fake.resetElapsed();
+  TEST_ASSERT_TRUE(dev.readSerialNumber(buf + 1).code == Err::NOT_SUPPORTED);
+  TEST_ASSERT_EQUAL_UINT32(0, fake.elapsedUs());
+  TEST_ASSERT_EQUAL_UINT32(0, fake.controlCount(0x10));
+}
+
+// Another probe could stand at the same address after invalidateDeviceState().
+void test_invalidated_capabilities_refuse_typed_calls_until_recover() {
+  FakeE2Transport fake;
+  EE871::EE871 dev;
+  TEST_ASSERT_TRUE(dev.invalidateDeviceState().code == Err::NOT_INITIALIZED);
+  TEST_ASSERT_FALSE(dev.capabilitiesKnown());
+  fake.setMv3(812);
+  fake.setMemory(0xC6, 0x2C);
+  fake.setMemory(0xC7, 0x01);
+  TEST_ASSERT_TRUE(beginFakeDevice(dev, fake).ok());
+  TEST_ASSERT_TRUE(dev.capabilitiesKnown());
+  TEST_ASSERT_TRUE(dev.getSettings().capabilitiesKnown);
+
+  const uint32_t rises = fake.clockRises;
+  TEST_ASSERT_TRUE(dev.invalidateDeviceState().ok());
+  TEST_ASSERT_FALSE(dev.capabilitiesKnown());
+  TEST_ASSERT_FALSE(dev.getSettings().capabilitiesKnown);
+  TEST_ASSERT_FALSE(dev.hasSerialNumber() || dev.hasLowPowerMode() || dev.hasAutoAdjust());
+  TEST_ASSERT_TRUE(dev.isInitialized());
+
+  uint8_t bytes[16] = {};
+  uint8_t byte = 0;
+  int8_t factor = 0;
+  bool running = false;
+  const Status refused[] = {
+      dev.readSerialNumber(bytes), dev.readPartName(bytes), dev.writePartName(bytes),
+      dev.readErrorCode(byte), dev.writeBusAddress(1), dev.writeMeasurementInterval(150),
+      dev.readCo2IntervalFactor(factor), dev.writeCo2IntervalFactor(1), dev.writeCo2Filter(1),
+      dev.readOperatingMode(byte), dev.writeOperatingMode(0), dev.readAutoAdjustStatus(running),
+      dev.startAutoAdjust(), dev.resyncPersistentConfig()};
+  for (const Status& st : refused) {
+    assertSameStatus(Status::Error(Err::STATE_UNKNOWN, "Capabilities unknown; call recover()"), st);
+  }
+  TEST_ASSERT_EQUAL_UINT32(rises, fake.clockRises);
+  TEST_ASSERT_EQUAL_UINT32(0, dev.totalFailures());
+  TEST_ASSERT_FALSE(dev.persistentConfigDirty());
+
+  // Calls that need no cached capability go on.
+  uint16_t word = 0;
+  TEST_ASSERT_TRUE(dev.readCo2Fast(word).ok());
+  TEST_ASSERT_EQUAL_UINT16(812, word);
+  TEST_ASSERT_TRUE(dev.readMeasurementInterval(word).ok());
+  TEST_ASSERT_EQUAL_UINT16(300, word);
+  TEST_ASSERT_TRUE(dev.customWrite(0xD3, 21).ok());
+  Co2ReadResult sample;
+  TEST_ASSERT_TRUE(dev.readCo2FastSample(sample).ok());
+  TEST_ASSERT_TRUE(sample.ppmValid);
+
+  TEST_ASSERT_TRUE(dev.recover().ok());
+  TEST_ASSERT_TRUE(dev.capabilitiesKnown());
+  TEST_ASSERT_TRUE(dev.writeCo2Filter(5).ok());
+  dev.end();
+  TEST_ASSERT_FALSE(dev.capabilitiesKnown());
+}
+
+void test_bus_address_write_looks_at_the_new_address_first() {
+  for (uint8_t scenario = 0; scenario < 3; ++scenario) {
+    SharedE2Bus bus;
+    auto& a = bus.nodes[0];
+    auto& b = bus.nodes[1];
+    a.setDeviceAddress(2);
+    a.setMemory(0xC0, 2);
+    b.setDeviceAddress(5);
+    EE871::EE871 dev;
+    TEST_ASSERT_TRUE(dev.begin(bus.config(2)).ok());
+    a.clearFrames();
+    if (scenario == 1) b.setCorruptReadPec(true);
+    const uint8_t target = scenario == 2 ? 6 : 5;
+    const Status st = dev.writeBusAddress(target);
+    // C0h in two passes, then one identity frame at the new address: 1 << 4 | 5 << 1 | 1 = 1Bh.
+    TEST_ASSERT_EQUAL_HEX8(0x54, a.frames[0].control);
+    TEST_ASSERT_EQUAL_HEX8(0xC0, a.frames[0].data);
+    TEST_ASSERT_EQUAL_HEX8(0x55, a.frames[1].control);
+    TEST_ASSERT_EQUAL_HEX8(scenario == 2 ? 0x1D : 0x1B, a.frames[4].control);
+    TEST_ASSERT_EQUAL_UINT32(0, dev.totalFailures());
+    TEST_ASSERT_EQUAL_UINT8(2, dev.getConfig().deviceAddress);
+    if (scenario != 2) {
+      assertSameStatus(Status::Error(Err::ADDRESS_IN_USE,
+          "Another device answers at the new address", 5), st);
+      TEST_ASSERT_EQUAL_UINT32(5, a.frameCount);
+      TEST_ASSERT_EQUAL_UINT32(0, a.controlCount(0x14));
+      TEST_ASSERT_EQUAL_UINT8(2, a.memory(0xC0));
+      TEST_ASSERT_TRUE(dev.getLastPersistentOperation().effect() == PersistentEffect::NONE);
+      TEST_ASSERT_FALSE(dev.persistentConfigDirty());
+      // The raw call stays free, for a bench that knows what it does.
+      TEST_ASSERT_TRUE(dev.customWrite(0xC0, 5).ok());
+      TEST_ASSERT_EQUAL_UINT8(5, a.memory(0xC0));
+      continue;
+    }
+    TEST_ASSERT_TRUE(st.ok());
+    TEST_ASSERT_EQUAL_UINT8(6, a.memory(0xC0));
+    TEST_ASSERT_EQUAL_UINT32(1, a.controlCount(0x14));
+    TEST_ASSERT_EQUAL_UINT8(0, b.memory(0xC0));
+  }
+}
+
+void test_bus_address_write_keeps_its_own_address_and_stops_on_a_bus_fault() {
+  FakeE2Transport fake;
+  fake.setDeviceAddress(2);
+  fake.setMemory(0xC0, 2);
+  EE871::EE871 dev;
+  Config cfg = fake.makeConfig();
+  cfg.deviceAddress = 2;
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  // The probe itself answers at its present address. That is no other device.
+  TEST_ASSERT_TRUE(dev.writeBusAddress(2).ok());
+  TEST_ASSERT_EQUAL_UINT32(1, fake.controlCount(0x14));
+  TEST_ASSERT_EQUAL_UINT32(1, fake.controlCount(0x15)); // Only the identity read of begin().
+
+  // No answer from the probe itself: no look and no write.
+  fake.nackNextPointer();
+  TEST_ASSERT_TRUE(dev.writeBusAddress(3).code == Err::NACK);
+  TEST_ASSERT_EQUAL_UINT32(0, fake.controlCount(0x17));
+
+  // A line fault while it looks gives no answer about the address.
+  fake.holdClockAtStop(0x17, FakeE2Transport::StopFault::SDA_RISE);
+  TEST_ASSERT_TRUE(dev.writeBusAddress(3).code == Err::BUS_STUCK);
+  TEST_ASSERT_EQUAL_UINT32(1, fake.controlCount(0x14));
+  TEST_ASSERT_EQUAL_UINT8(2, fake.memory(0xC0));
+  TEST_ASSERT_TRUE(dev.getLastPersistentOperation().effect() == PersistentEffect::NONE);
+}
+
+void test_cleanup_error_belongs_to_the_last_failed_transfer() {
+  FakeE2Transport fake;
+  EE871::EE871 dev;
+  TEST_ASSERT_TRUE(dev.lastCleanupError().ok());
+  TEST_ASSERT_TRUE(beginFakeDevice(dev, fake).ok());
+  fake.setDevicePresent(false);
+  // START release, 9 control bits, then the STOP release.
+  fake.stretchClockReleaseAfter(11, dev.getConfig().bitTimeoutUs + 1U);
+  uint8_t value = 0;
+  assertSameStatus(Status::Error(Err::NACK, "Control byte NACK"), dev.readStatus(value));
+  assertSameStatus(Status::Error(Err::TIMEOUT, "Clock stretch timeout", 25), dev.lastCleanupError());
+  // A later NACK with a good STOP replaces it.
+  TEST_ASSERT_TRUE(dev.setCustomPointer(1).code == Err::NACK);
+  TEST_ASSERT_TRUE(dev.lastCleanupError().ok());
+  fake.stretchClockReleaseAfter(11, dev.getConfig().bitTimeoutUs + 1U);
+  TEST_ASSERT_TRUE(dev.setCustomPointer(1).code == Err::NACK);
+  TEST_ASSERT_TRUE(dev.lastCleanupError().code == Err::TIMEOUT);
+  dev.end();
+  TEST_ASSERT_TRUE(dev.lastCleanupError().ok());
+}
+
+void test_failed_begin_keeps_its_cleanup_error() {
+  FakeE2Transport fake;
+  EE871::EE871 dev;
+  fake.setDevicePresent(false);
+  fake.stretchClockReleaseAfter(11, 26);
+  assertSameStatus(Status::Error(Err::NACK, "Control byte NACK"), beginFakeDevice(dev, fake));
+  TEST_ASSERT_TRUE(dev.state() == DriverState::UNINIT);
+  TEST_ASSERT_FALSE(dev.isInitialized());
+  assertSameStatus(Status::Error(Err::TIMEOUT, "Clock stretch timeout", 25), dev.lastCleanupError());
+  fake.setDevicePresent(true);
+  TEST_ASSERT_TRUE(beginFakeDevice(dev, fake).ok());
+  TEST_ASSERT_TRUE(dev.lastCleanupError().ok());
+}
+
+// E2 v4.1 section 2.2.1: a level of SDA is a bit only while SCL is high.
+void test_sda_counts_only_while_the_clock_is_high() {
+  // Acknowledge of control byte, register and data. Then nothing is stored.
+  for (const uint8_t clock : {9, 18, 27}) {
+    FakeE2Transport fake;
+    EE871::EE871 dev;
+    TEST_ASSERT_TRUE(beginFakeDevice(dev, fake).ok());
+    fake.dipClock(clock, 50, 70);
+    assertSameStatus(Status::Error(Err::BUS_STUCK, "SCL fell during ACK"), dev.writeCo2Filter(42));
+    TEST_ASSERT_TRUE(dev.getLastPersistentOperation().effect() == PersistentEffect::NONE);
+    TEST_ASSERT_FALSE(dev.persistentConfigDirty());
+    TEST_ASSERT_EQUAL_UINT8(0, fake.memory(0xD3));
+  }
+  {  // The probe has stored the byte and released SDA, which looks like a NACK.
+    FakeE2Transport fake;
+    EE871::EE871 dev;
+    TEST_ASSERT_TRUE(beginFakeDevice(dev, fake).ok());
+    fake.dipClock(36, 50, 70);
+    const Status st = dev.writeCo2Filter(42);
+    assertSameStatus(Status::Error(Err::BUS_STUCK, "SCL fell during ACK"), st);
+    TEST_ASSERT_EQUAL_UINT8(42, fake.memory(0xD3));
+    TEST_ASSERT_TRUE(dev.getLastPersistentOperation().effect() == PersistentEffect::POSSIBLE);
+    assertDirtyWithOriginalError(dev, st);
+  }
+  for (const uint8_t clock : {10, 17, 19, 26}) {  // first and last bit of data and PEC
+    FakeE2Transport fake;
+    EE871::EE871 dev;
+    TEST_ASSERT_TRUE(beginFakeDevice(dev, fake).ok());
+    fake.dipClock(clock, 50, 70);
+    uint8_t status = 0xA5;
+    assertSameStatus(Status::Error(Err::BUS_STUCK, "SCL fell during a data bit"), dev.readStatus(status));
+    TEST_ASSERT_EQUAL_HEX8(0xA5, status);
+    TEST_ASSERT_TRUE(fake.masterSclReleased() && fake.masterSdaReleased());
+  }
+}
+
+// Without a START nobody listens. The missing ACK must not look like a free address.
+void test_start_needs_a_high_clock() {
+  enum class Low { AROUND, BEFORE, BEHIND };
+  for (const Low low : {Low::AROUND, Low::BEFORE, Low::BEHIND}) {
+    SharedE2Bus bus;
+    auto& a = bus.nodes[0];
+    auto& b = bus.nodes[1];
+    a.setDeviceAddress(2);
+    a.setMemory(0xC0, 2);
+    b.setDeviceAddress(5);
+    EE871::EE871 dev;
+    TEST_ASSERT_TRUE(dev.begin(bus.config(2)).ok());
+    // C0h takes four frames. SDA falls 108 us after the clock of their last STOP: 2 * 4 us hold, 100 us idle.
+    for (auto& node : bus.nodes) {
+      if (low == Low::AROUND) node.dipClock(2 * (37 + 28), 103, 10);
+      else node.hideStart(5, low == Low::BEHIND);
+    }
+    assertSameStatus(Status::Error(Err::BUS_STUCK, "SCL fell before START"), dev.writeBusAddress(5));
+    TEST_ASSERT_EQUAL_UINT32(0, a.controlCount(0x14));
+    TEST_ASSERT_EQUAL_UINT8(2, a.memory(0xC0));
+    TEST_ASSERT_TRUE(dev.getLastPersistentOperation().effect() == PersistentEffect::NONE);
+    TEST_ASSERT_TRUE(dev.writeBusAddress(5).code == Err::ADDRESS_IN_USE);
+  }
+}
+
+// E2 v4.1 section 3.3.1. The stale pointer of a lost update then reads the next byte.
+void test_direct_write_moves_the_pointer() {
+  FakeE2Transport fake;
+  EE871::EE871 dev;
+  TEST_ASSERT_TRUE(beginFakeDevice(dev, fake).ok());
+  fake.setMemory(0xD4, 0x77);
+  TEST_ASSERT_TRUE(dev.setCustomPointer(0xD3).ok());
+  fake.nackNextPointer();
+  const Status st = dev.writeCo2Filter(42);
+  TEST_ASSERT_TRUE(st.code == Err::NACK);
+  TEST_ASSERT_EQUAL_UINT8(42, fake.memory(0xD3));
+  TEST_ASSERT_TRUE(dev.getLastPersistentOperation().effect() == PersistentEffect::ACKNOWLEDGED);
+  assertDirtyWithOriginalError(dev, st);
+  uint8_t value = 0;
+  TEST_ASSERT_TRUE(dev.readControlByte(cmd::MAIN_CUSTOM_PTR, value).ok());
+  TEST_ASSERT_EQUAL_HEX8(0x77, value);
+}
+
+// Only a success ends OFFLINE, also below the threshold.
+void test_offline_stays_until_a_transfer_works() {
+  FakeE2Transport fake;
+  EE871::EE871 dev;
+  TEST_ASSERT_TRUE(beginFakeDevice(dev, fake, 5).ok());
+  fake.setDevicePresent(false);
+  TEST_ASSERT_TRUE(dev.recover().code == Err::NACK);
+  uint8_t status = 0;
+  for (uint8_t failures = 2; failures <= 7; ++failures) {
+    TEST_ASSERT_TRUE(dev.readStatus(status).code == Err::NACK);
+    TEST_ASSERT_EQUAL_UINT8(failures, dev.consecutiveFailures());
+    TEST_ASSERT_TRUE(dev.state() == DriverState::OFFLINE);
+    TEST_ASSERT_FALSE(dev.isOnline());
+  }
+  fake.setDevicePresent(true);
+  TEST_ASSERT_TRUE(dev.readStatus(status).ok());
+  TEST_ASSERT_TRUE(dev.state() == DriverState::READY);
+  fake.setDevicePresent(false);
+  TEST_ASSERT_TRUE(dev.readStatus(status).code == Err::NACK);
+  TEST_ASSERT_TRUE(dev.state() == DriverState::DEGRADED);
+}
+
+// Section 3.6 of the protocol guide. By hand, with 100 us for every phase and hold: a read frame has 27 clocks of
+// 210 us, a write frame 36. START takes 300 us, STOP 310 us.
+void test_normal_times_are_those_of_the_protocol_guide() {
+  constexpr uint32_t READ = 27 * 210 + 610, WRITE = 36 * 210 + 610;
+  constexpr uint32_t CUSTOM = 2 * WRITE + 2 * READ, STORED = WRITE + 150000 + CUSTOM;
+  TEST_ASSERT_EQUAL_UINT32(6280, READ);
+  TEST_ASSERT_EQUAL_UINT32(8170, WRITE);
+  static FakeE2Transport fake;
+  fake.reset();
+  fake.setMemory(5, 1);
+  fake.setMemory(6, 8);
+  fake.setDeviceAddress(0);
+  const Config timing;
+  Config cfg = fake.makeConfig();
+  cfg.startHoldUs = timing.startHoldUs;
+  cfg.stopHoldUs = timing.stopHoldUs;
+  cfg.writeDelayMs = timing.writeDelayMs;
+  cfg.intervalWriteDelayMs = timing.intervalWriteDelayMs;
+  static EE871::EE871 dev;
+  dev.end();
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  TEST_ASSERT_EQUAL_UINT32(4 * READ + 2 * WRITE + 6 * READ, fake.elapsedUs());
+  TEST_ASSERT_EQUAL_UINT32(79140, fake.elapsedUs());
+  struct Row { const char* name; Status (*call)(); uint32_t us, shown; };
+  const Row rows[] = {
+      {"recover", [] { return dev.recover(); }, 79140 + 2110, 81},
+      {"probe", [] { return dev.probe(); }, 4 * READ, 25},
+      {"readStatus", [] { uint8_t v; return dev.readStatus(v); }, READ, 6},
+      {"readCo2Fast", [] { uint16_t v; return dev.readCo2Fast(v); }, 2 * READ, 13},
+      {"readCo2FastSample", [] { Co2ReadResult v; return dev.readCo2FastSample(v); }, 3 * READ, 19},
+      {"customRead 1", [] { uint8_t v; return dev.customRead(0xD3, v); }, CUSTOM, 29},
+      {"customRead 2", [] { uint8_t v[2]; return dev.customRead(0xC6, v, 2); }, CUSTOM + 2 * READ, 41},
+      {"customRead 16", [] { uint8_t v[16]; return dev.customRead(0xA0, v, 16); }, CUSTOM + 30 * READ, 217},
+      {"customRead 256", [] { uint8_t v[256]; return dev.customRead(0, v, 256); }, CUSTOM + 510 * READ, 3232},
+      {"readCo2Offset", [] { int16_t v; return dev.readCo2Offset(v); }, 2 * CUSTOM + 2 * READ, 70},
+      {"readCo2CalPoints", [] { uint16_t a, b; return dev.readCo2CalPoints(a, b); }, 2 * CUSTOM + 6 * READ, 95},
+      {"writeCo2Filter", [] { return dev.writeCo2Filter(3); }, STORED, 187},
+      {"writeBusAddress same", [] { return dev.writeBusAddress(0); }, CUSTOM + STORED, 216},
+      {"writeBusAddress other", [] { return dev.writeBusAddress(3); }, CUSTOM + 2500 + STORED, 218},
+      {"writeMeasurementInterval", [] { return dev.writeMeasurementInterval(200); }, 2 * WRITE + 300000 + CUSTOM + 2 * READ, 358},
+      {"writeCo2Offset", [] { return dev.writeCo2Offset(3); }, CUSTOM + 2 * STORED, 403},
+      {"writePartName", [] { const uint8_t v[16] = {}; return dev.writePartName(v); }, 16 * STORED, 2993},
+  };
+  for (const Row& row : rows) {
+    fake.resetElapsed();
+    TEST_ASSERT_TRUE_MESSAGE(row.call().ok(), row.name);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(row.us, fake.elapsedUs(), row.name);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(row.shown, (row.us + 500) / 1000, row.name);
+  }
+}
+
+void test_failed_reads_leave_every_output_unchanged() {
+  FakeE2Transport fake;
+  EE871::EE871 dev;
+  fake.setMemory(0xC1, 200);
+  TEST_ASSERT_TRUE(beginFakeDevice(dev, fake, 255).ok());
+  fake.setCorruptReadPec(true);
+  uint8_t a = 0xA5, b = 0x5A;
+  uint16_t word = 0xBEEF;
+  int8_t factor = -7;
+  uint8_t block[16];
+  std::memset(block, 0x3C, sizeof(block));
+  // The first pass is good here, so the unconfirmed bytes are already known.
+  fake.setCorruptReadPec(false);
+  fake.corruptNextCustomReadPec(0xA5, 1);
+  TEST_ASSERT_TRUE(dev.readSerialNumber(block).code == Err::PEC_MISMATCH);
+  fake.corruptNextCustomReadPec(0xB5);
+  TEST_ASSERT_TRUE(dev.readPartName(block).code == Err::PEC_MISMATCH);
+  fake.changeMemoryAfterRead(0x43, 1);
+  TEST_ASSERT_TRUE(dev.customRead(0x40, block, 16).code == Err::E2_ERROR);
+  for (uint8_t value : block) TEST_ASSERT_EQUAL_HEX8(0x3C, value);
+  fake.setCorruptReadPec(true);
+  const Status failed[] = {
+      dev.readStatus(a), dev.readControlByte(0x7, a), dev.customRead(0xD3, a), dev.readErrorCode(a),
+      dev.readSubgroup(a), dev.readAvailableMeasurements(a), dev.readE2SpecVersion(a),
+      dev.readOperatingFunctions(a), dev.readOperatingModeSupport(a), dev.readSpecialFeatures(a),
+      dev.readBusAddress(a), dev.readCo2Filter(a), dev.readOperatingMode(a),
+      dev.readFirmwareVersion(a, b), dev.readGroup(word), dev.readU16(0xC, 0xD, word),
+      dev.readCo2Fast(word), dev.readCo2Average(word), dev.readMeasurementInterval(word),
+      dev.readCo2IntervalFactor(factor)};
+  for (const Status& st : failed) TEST_ASSERT_TRUE(st.code == Err::PEC_MISMATCH);
+  TEST_ASSERT_EQUAL_HEX8(0xA5, a);
+  TEST_ASSERT_EQUAL_HEX8(0x5A, b);
+  TEST_ASSERT_EQUAL_HEX16(0xBEEF, word);
+  TEST_ASSERT_EQUAL_INT8(-7, factor);
+}
+
+// C1h and D9h change by themselves, so two good passes can differ.
+void test_live_register_that_changes_between_the_passes_is_no_bus_fault() {
+  FakeE2Transport fake;
+  EE871::EE871 dev;
+  TEST_ASSERT_TRUE(beginFakeDevice(dev, fake).ok());
+  fake.setMemory(0xD9, 1);
+  fake.changeMemoryAfterRead(0xD9, 0);
+  bool running = true;
+  assertUnconfirmed(dev.readAutoAdjustStatus(running), 0xD900);
+  TEST_ASSERT_TRUE(running);
+  TEST_ASSERT_TRUE(dev.state() == DriverState::READY);
+  TEST_ASSERT_TRUE(dev.readAutoAdjustStatus(running).ok());
+  TEST_ASSERT_FALSE(running);
+
+  fake.setMv3(812);
+  fake.setStatus(8);
+  fake.setMemory(0xC1, 200);
+  fake.changeMemoryAfterRead(0xC1, 201);
+  Co2ReadResult out;
+  const Status st = dev.readCo2FastSample(out);
+  TEST_ASSERT_TRUE(st.code == Err::CO2_SENSOR_ERROR);
+  TEST_ASSERT_EQUAL_INT32(8, st.detail);
+  assertUnconfirmed(out.errorCodeReadStatus, 0xC1C9);
+  TEST_ASSERT_FALSE(out.errorCodeValid || out.ppmValid);
+  TEST_ASSERT_TRUE(dev.readCo2FastSample(out).code == Err::CO2_SENSOR_ERROR);
+  TEST_ASSERT_TRUE(out.errorCodeValid);
+  TEST_ASSERT_EQUAL_UINT8(201, out.errorCode);
+  TEST_ASSERT_EQUAL_UINT32(0, dev.totalFailures());
+}
+
+void test_failure_streak_stops_at_255() {
+  FakeE2Transport fake;
+  EE871::EE871 dev;
+  TEST_ASSERT_TRUE(beginFakeDevice(dev, fake, 255).ok());
+  fake.setDevicePresent(false);
+  uint8_t value = 0;
+  for (uint16_t i = 1; i <= 300; ++i) {
+    TEST_ASSERT_TRUE(dev.readStatus(value).code == Err::NACK);
+    TEST_ASSERT_EQUAL_UINT8(i < 255 ? i : 255, dev.consecutiveFailures());
+    TEST_ASSERT_TRUE(dev.state() == (i < 255 ? DriverState::DEGRADED : DriverState::OFFLINE));
+  }
+  TEST_ASSERT_EQUAL_UINT32(300, dev.totalFailures());
+}
+
+// Control bytes and addresses stand here as literals of E2 v4.1 and AN1611-1.
+void test_identity_and_configuration_readers_use_their_own_register() {
+  FakeE2Transport fake;
+  fake.setAvailableMeasurements(0x0F);
+  EE871::EE871 dev;
+  uint8_t byte = 0;
+  uint16_t word = 0;
+  TEST_ASSERT_TRUE(dev.readBusAddress(byte).code == Err::NOT_INITIALIZED);
+  TEST_ASSERT_TRUE(dev.readGroup(word).code == Err::NOT_INITIALIZED);
+  TEST_ASSERT_TRUE(dev.readU16(0xC, 0xD, word).code == Err::NOT_INITIALIZED);
+  TEST_ASSERT_TRUE(beginFakeDevice(dev, fake).ok());
+
+  TEST_ASSERT_TRUE(dev.readGroup(word).ok());
+  TEST_ASSERT_EQUAL_HEX16(0x0367, word);
+  TEST_ASSERT_TRUE(dev.readSubgroup(byte).ok());
+  TEST_ASSERT_EQUAL_HEX8(0x09, byte);
+  TEST_ASSERT_TRUE(dev.readAvailableMeasurements(byte).ok());
+  TEST_ASSERT_EQUAL_HEX8(0x0F, byte);
+  TEST_ASSERT_EQUAL_UINT32(2, fake.controlCount(0x31));
+
+  const struct {
+    Status (EE871::EE871::*read)(uint8_t&);
+    uint8_t address, value;
+  } registers[] = {{&EE871::EE871::readOperatingFunctions, 0x07, 0x93},
+                   {&EE871::EE871::readOperatingModeSupport, 0x08, 0x02},
+                   {&EE871::EE871::readSpecialFeatures, 0x09, 0x01},
+                   {&EE871::EE871::readBusAddress, 0xC0, 0x06},
+                   {&EE871::EE871::readErrorCode, 0xC1, 0xCA},
+                   {&EE871::EE871::readCo2Filter, 0xD3, 0x21}};
+  for (const auto& r : registers) {
+    fake.setMemory(r.address, r.value);
+    fake.clearFrames();
+    TEST_ASSERT_TRUE((dev.*r.read)(byte).ok());
+    TEST_ASSERT_EQUAL_HEX8(r.value, byte);
+    TEST_ASSERT_EQUAL_UINT32(4, fake.frameCount);
+    assertPointerFrame(fake.frames[0], r.address, static_cast<uint8_t>(0x50 + r.address));
+  }
+  const uint8_t name[] = {'E', 'E', '8', '7', '1', '-', 'H', 'V', '1', 0, 0, 0, 0, 0, 0, 0x7E};
+  for (uint8_t i = 0; i < 16; ++i) fake.setMemory(static_cast<uint8_t>(0xB0 + i), name[i]);
+  uint8_t text[16] = {};
+  TEST_ASSERT_TRUE(dev.readPartName(text).ok());
+  TEST_ASSERT_EQUAL_UINT8_ARRAY(name, text, 16);
+
+  fake.setMv4(0x1234);
+  TEST_ASSERT_TRUE(dev.readU16(0xE, 0xF, word).ok());
+  TEST_ASSERT_EQUAL_HEX16(0x1234, word);
+  word = 7;
+  TEST_ASSERT_TRUE(dev.readU16(0x10, 0xF, word).code == Err::INVALID_PARAM);
+  TEST_ASSERT_TRUE(dev.readU16(0xE, 0x6, word).code == Err::NOT_SUPPORTED);
+  TEST_ASSERT_TRUE(dev.readControlByte(0x8, byte).code == Err::NOT_SUPPORTED);
+  TEST_ASSERT_EQUAL_UINT16(7, word);
+
+  // A probe of another kind after begin(): only the detail of the error has its value.
+  fake.setGroup(0x0366);
+  fake.setSubgroup(8);
+  byte = 9;
+  assertSameStatus(Status::Error(Err::NOT_SUPPORTED, "Unexpected group id", 0x0366), dev.readGroup(word));
+  TEST_ASSERT_EQUAL_UINT16(7, word);
+  assertSameStatus(Status::Error(Err::NOT_SUPPORTED, "Unexpected subgroup id", 8), dev.readSubgroup(byte));
+  TEST_ASSERT_EQUAL_UINT8(9, byte);
+
+  TEST_ASSERT_TRUE(EE871::EE871::hasCo2Error(0x08));
+  TEST_ASSERT_TRUE(EE871::EE871::hasCo2Error(0xFF));
+  TEST_ASSERT_FALSE(EE871::EE871::hasCo2Error(0xF7));
+}
+
+// E2 v4.1 is the E2 interface specification, AN1611-1 the note for EE871.
+void test_command_table_matches_the_documents() {
+  struct Row { const char* name; uint32_t value; uint32_t literal; const char* place; };
+#define CONSTANT(name, literal, place) {#name, cmd::name, literal, place}
+  const Row rows[] = {
+      CONSTANT(DEVICE_ADDRESS_MIN, 0U, "E2 v4.1 2.2.3 Fig. 4"),
+      CONSTANT(DEVICE_ADDRESS_MAX, 7U, "E2 v4.1 2.2.3 Fig. 4"),
+      CONSTANT(DEFAULT_DEVICE_ADDRESS, 0U, "E2 v4.1 2.4.1 p. 14"),
+      CONSTANT(RW_READ, 0x01U, "E2 v4.1 2.2.3 Fig. 4"),
+      CONSTANT(RW_WRITE, 0x00U, "E2 v4.1 2.2.3 Fig. 4"),
+      CONSTANT(ADDR_SHIFT, 1U, "E2 v4.1 2.2.3 Fig. 4"),
+      CONSTANT(MAIN_SHIFT, 4U, "E2 v4.1 2.2.3 Fig. 4"),
+      CONSTANT(MAIN_TYPE_LO, 0x1U, "E2 v4.1 2.3.1 p. 7"),
+      CONSTANT(MAIN_CUSTOM_WRITE, 0x1U, "E2 v4.1 2.3.2 p. 10"),
+      CONSTANT(MAIN_TYPE_SUB, 0x2U, "E2 v4.1 2.3.1 p. 7"),
+      CONSTANT(MAIN_AVAIL_MEAS, 0x3U, "E2 v4.1 2.3.1 p. 7"),
+      CONSTANT(MAIN_TYPE_HI, 0x4U, "E2 v4.1 2.3.1 p. 7"),
+      CONSTANT(MAIN_CUSTOM_PTR, 0x5U, "E2 v4.1 2.3.1 p. 7 and 2.3.2 p. 10"),
+      CONSTANT(MAIN_STATUS, 0x7U, "E2 v4.1 2.3.1 p. 7"),
+      CONSTANT(MAIN_MV1_LO, 0x8U, "E2 v4.1 2.3.1 p. 7"),
+      CONSTANT(MAIN_MV1_HI, 0x9U, "E2 v4.1 2.3.1 p. 7"),
+      CONSTANT(MAIN_MV2_LO, 0xAU, "E2 v4.1 2.3.1 p. 7"),
+      CONSTANT(MAIN_MV2_HI, 0xBU, "E2 v4.1 2.3.1 p. 7"),
+      CONSTANT(MAIN_MV3_LO, 0xCU, "E2 v4.1 2.3.1 p. 7"),
+      CONSTANT(MAIN_MV3_HI, 0xDU, "E2 v4.1 2.3.1 p. 7"),
+      CONSTANT(MAIN_MV4_LO, 0xEU, "E2 v4.1 2.3.1 p. 7"),
+      CONSTANT(MAIN_MV4_HI, 0xFU, "E2 v4.1 2.3.1 p. 7"),
+      CONSTANT(SENSOR_GROUP_ID, 0x0367U, "E2 v4.1 2.3.1.2"),
+      CONSTANT(SENSOR_SUBGROUP_ID, 0x09U, "AN1611-1 1"),
+      CONSTANT(AVAILABLE_MEAS_MASK, 0x08U, "AN1611-1 1"),
+      CONSTANT(AVAILABLE_MEAS_RESERVED_MASK, 0xF0U, "E2 v4.1 2.3.1.3 p. 8"),
+      CONSTANT(STATUS_CO2_ERROR_BIT, 3U, "E2 v4.1 2.3.1.7"),
+      CONSTANT(STATUS_CO2_ERROR_MASK, 0x08U, "E2 v4.1 2.3.1.7"),
+      CONSTANT(STATUS_RESERVED_MASK, 0xF0U, "E2 v4.1 2.3.1.7"),
+      CONSTANT(CUSTOM_FW_VERSION_MAIN, 0x00U, "E2 v4.1 2.4.1 p. 12"),
+      CONSTANT(CUSTOM_FW_VERSION_SUB, 0x01U, "E2 v4.1 2.4.1 p. 12"),
+      CONSTANT(CUSTOM_E2_SPEC_VERSION, 0x02U, "E2 v4.1 2.4.1 p. 12"),
+      CONSTANT(CUSTOM_ADJUSTMENT_SUPPORT, 0x03U, "E2 v4.1 2.4.1 p. 12"),
+      CONSTANT(CUSTOM_ADJUSTMENT_POINT_SUPPORT, 0x04U, "E2 v4.1 2.4.1 p. 12"),
+      CONSTANT(CUSTOM_GLOBAL_DATE_SUPPORT, 0x05U, "E2 v4.1 2.4.1 p. 12"),
+      CONSTANT(CUSTOM_CO2_DATE_SUPPORT, 0x06U, "E2 v4.1 2.4.1 p. 12"),
+      CONSTANT(CUSTOM_OPERATING_FUNCTIONS, 0x07U, "E2 v4.1 2.4.1 p. 12"),
+      CONSTANT(CUSTOM_OPERATING_MODE_SUPPORT, 0x08U, "E2 v4.1 2.4.1 p. 12"),
+      CONSTANT(CUSTOM_SPECIAL_FEATURES, 0x09U, "E2 v4.1 2.4.1 p. 12"),
+      CONSTANT(ADJUSTMENT_CO2_MASK, 0x08U, "E2 v4.1 2.4.1 p. 12"),
+      CONSTANT(ADJUSTMENT_SUPPORT_RESERVED_MASK, 0xF0U, "E2 v4.1 2.4.1 p. 12"),
+      CONSTANT(GLOBAL_DATE_MASK, 0x01U, "E2 v4.1 2.4.1 p. 12"),
+      CONSTANT(OPERATING_FUNCTIONS_RESERVED_MASK, 0x08U, "E2 v4.1 2.4.1.3 p. 15"),
+      CONSTANT(MODE_SUPPORT_RESERVED_MASK, 0xFCU, "E2 v4.1 2.4.1.4 p. 16"),
+      CONSTANT(SPECIAL_FEATURES_RESERVED_MASK, 0xFEU, "E2 v4.1 2.4.1.5 p. 17"),
+      CONSTANT(CUSTOM_CO2_OFFSET_L, 0x58U, "E2 v4.1 2.4.1 p. 13"),
+      CONSTANT(CUSTOM_CO2_OFFSET_H, 0x59U, "E2 v4.1 2.4.1 p. 13"),
+      CONSTANT(CUSTOM_CO2_GAIN_L, 0x5AU, "E2 v4.1 2.4.1 p. 13"),
+      CONSTANT(CUSTOM_CO2_GAIN_H, 0x5BU, "E2 v4.1 2.4.1 p. 13"),
+      CONSTANT(CUSTOM_CO2_POINT_L_L, 0x5CU, "E2 v4.1 2.4.1 p. 13"),
+      CONSTANT(CUSTOM_CO2_POINT_L_H, 0x5DU, "E2 v4.1 2.4.1 p. 13"),
+      CONSTANT(CUSTOM_CO2_POINT_U_L, 0x5EU, "E2 v4.1 2.4.1 p. 13"),
+      CONSTANT(CUSTOM_CO2_POINT_U_H, 0x5FU, "E2 v4.1 2.4.1 p. 13"),
+      CONSTANT(CUSTOM_GLOBAL_ADJUSTMENT_DATE, 0x80U, "E2 v4.1 2.4.1 p. 14"),
+      CONSTANT(CUSTOM_CO2_ADJUSTMENT_DATE, 0x8CU, "E2 v4.1 2.4.1 p. 14"),
+      CONSTANT(ADJUSTMENT_DATE_LEN, 3U, "E2 v4.1 2.4.1 p. 14"),
+      CONSTANT(CUSTOM_SERIAL_START, 0xA0U, "E2 v4.1 2.4.1 p. 14"),
+      CONSTANT(CUSTOM_SERIAL_LEN, 16U, "E2 v4.1 2.4.1 p. 14"),
+      CONSTANT(CUSTOM_PART_NAME_START, 0xB0U, "E2 v4.1 2.4.1 p. 14"),
+      CONSTANT(CUSTOM_PART_NAME_LEN, 16U, "E2 v4.1 2.4.1 p. 14"),
+      CONSTANT(CUSTOM_BUS_ADDRESS, 0xC0U, "E2 v4.1 2.4.1 p. 14"),
+      CONSTANT(CUSTOM_ERROR_CODE, 0xC1U, "E2 v4.1 2.4.1 p. 14"),
+      CONSTANT(CUSTOM_INTERVAL_L, 0xC6U, "E2 v4.1 2.4.1 p. 14"),
+      CONSTANT(CUSTOM_INTERVAL_H, 0xC7U, "E2 v4.1 2.4.1 p. 14"),
+      CONSTANT(CUSTOM_CO2_INTERVAL_FACTOR, 0xCBU, "E2 v4.1 2.4.1 p. 14"),
+      CONSTANT(CUSTOM_FILTER_CO2, 0xD3U, "E2 v4.1 2.4.1 p. 14"),
+      CONSTANT(CUSTOM_OPERATING_MODE, 0xD8U, "E2 v4.1 2.4.1 p. 14"),
+      CONSTANT(CUSTOM_AUTO_ADJUST, 0xD9U, "E2 v4.1 2.4.1 p. 14"),
+      CONSTANT(CUSTOM_POINTER_LOW, 0xFEU, "E2 v4.1 2.4.1 p. 14"),
+      CONSTANT(CUSTOM_POINTER_HIGH, 0xFFU, "E2 v4.1 2.4.1 p. 14"),
+      CONSTANT(CUSTOM_MEMORY_SIZE, 256U, "E2 v4.1 2.3.1.5"),
+      CONSTANT(INTERVAL_MIN_DECISEC, 150U, "AN1611-1 7.3"),
+      CONSTANT(INTERVAL_MAX_DECISEC, 36000U, "AN1611-1 7.3"),
+      CONSTANT(BUS_ADDRESS_MIN, 0U, "E2 v4.1 2.4.1 p. 14"),
+      CONSTANT(BUS_ADDRESS_MAX, 7U, "E2 v4.1 2.4.1 p. 14"),
+      CONSTANT(BUS_RESET_CLOCKS, 9U, "Choice of the driver"),
+      CONSTANT(WRITE_DELAY_MAX_MS, 5000U, "Choice of the driver, AN1611-1 5 needs 150"),
+      CONSTANT(READ_NACK_RETRIES_MAX, 3U, "Choice of the driver"),
+      CONSTANT(READ_NACK_RETRY_DELAY_US, 1000U, "Choice of the driver"),
+      CONSTANT(INTERVAL_WRITE_DELAY_MAX_MS, 5000U, "Choice of the driver, AN1611-1 5 needs 300"),
+      CONSTANT(CO2_ERROR_SUPPLY_VOLTAGE_LOW, 1U, "AN1611-1 3"),
+      CONSTANT(CO2_ERROR_SENSOR_COUNTS_LOW, 200U, "AN1611-1 3"),
+      CONSTANT(CO2_ERROR_SENSOR_COUNTS_HIGH, 201U, "AN1611-1 3"),
+      CONSTANT(CO2_ERROR_SUPPLY_VOLTAGE_BREAKDOWN, 202U, "AN1611-1 3"),
+      CONSTANT(FEATURE_SERIAL_NUMBER, 0x01U, "E2 v4.1 2.4.1.3 p. 15"),
+      CONSTANT(FEATURE_PART_NAME, 0x02U, "E2 v4.1 2.4.1.3 p. 15"),
+      CONSTANT(FEATURE_ADDRESS_CONFIG, 0x04U, "E2 v4.1 2.4.1.3 p. 15"),
+      CONSTANT(FEATURE_GLOBAL_INTERVAL, 0x10U, "E2 v4.1 2.4.1.3 p. 15"),
+      CONSTANT(FEATURE_SPECIFIC_INTERVAL, 0x20U, "E2 v4.1 2.4.1.3 p. 15"),
+      CONSTANT(FEATURE_FILTER_CONFIG, 0x40U, "E2 v4.1 2.4.1.3 p. 15"),
+      CONSTANT(FEATURE_ERROR_CODE, 0x80U, "E2 v4.1 2.4.1.3 p. 15"),
+      CONSTANT(MODE_SUPPORT_LOW_POWER, 0x01U, "E2 v4.1 2.4.1.4 p. 16"),
+      CONSTANT(MODE_SUPPORT_E2_PRIORITY, 0x02U, "E2 v4.1 2.4.1.4 p. 16"),
+      CONSTANT(SPECIAL_FEATURE_AUTO_ADJUST, 0x01U, "E2 v4.1 2.4.1.5 p. 17"),
+      CONSTANT(OPERATING_MODE_MEASUREMODE_MASK, 0x01U, "E2 v4.1 2.4.1.4 p. 16"),
+      CONSTANT(OPERATING_MODE_E2_PRIORITY_MASK, 0x02U, "E2 v4.1 2.4.1.4 p. 16"),
+      CONSTANT(AUTO_ADJUST_RUNNING_MASK, 0x01U, "E2 v4.1 2.4.1.5 p. 17"),
+      CONSTANT(AUTO_ADJUST_RESERVED_MASK, 0xFEU, "E2 v4.1 2.4.1.5 p. 17"),
+  };
+#undef CONSTANT
+  char text[96];
+  for (const Row& row : rows) {
+    std::snprintf(text, sizeof(text), "%s (%s)", row.name, row.place);
+    TEST_ASSERT_EQUAL_HEX32_MESSAGE(row.literal, row.value, text);
+  }
+}
+
 int main() {
   UNITY_BEGIN();
+  RUN_TEST(test_command_table_matches_the_documents);
+  RUN_TEST(test_invalidated_capabilities_refuse_typed_calls_until_recover);
+  RUN_TEST(test_bus_address_write_looks_at_the_new_address_first);
+  RUN_TEST(test_bus_address_write_keeps_its_own_address_and_stops_on_a_bus_fault);
+  RUN_TEST(test_cleanup_error_belongs_to_the_last_failed_transfer);
+  RUN_TEST(test_failed_begin_keeps_its_cleanup_error);
+  RUN_TEST(test_sda_counts_only_while_the_clock_is_high);
+  RUN_TEST(test_start_needs_a_high_clock);
+  RUN_TEST(test_direct_write_moves_the_pointer);
+  RUN_TEST(test_offline_stays_until_a_transfer_works);
+  RUN_TEST(test_normal_times_are_those_of_the_protocol_guide);
+  RUN_TEST(test_failed_reads_leave_every_output_unchanged);
+  RUN_TEST(test_live_register_that_changes_between_the_passes_is_no_bus_fault);
+  RUN_TEST(test_failure_streak_stops_at_255);
+  RUN_TEST(test_identity_and_configuration_readers_use_their_own_register);
+  RUN_TEST(test_dropped_pointer_cannot_authorize_offset_or_gain);
+  RUN_TEST(test_custom_block_and_interval_require_two_matching_passes);
+  RUN_TEST(test_dropped_readback_pointer_never_verifies_an_unconfirmed_byte);
+  RUN_TEST(test_dropped_feature_pointer_fails_startup_and_recovery_closed);
+  RUN_TEST(test_checked_error_code_requires_matching_pointer_reads);
+  RUN_TEST(test_stop_requires_clock_high_on_both_sides_of_sda_rise);
+  RUN_TEST(test_consecutive_value_and_pointer_frames_meet_clock_high_minimum);
+  RUN_TEST(test_reserved_availability_rejected_across_identity_paths);
+  RUN_TEST(test_checked_samples_reject_reserved_status_before_decoding_error);
+  RUN_TEST(test_specific_interval_read_requires_support_but_raw_diagnostics_remain);
+  RUN_TEST(test_resync_requires_current_factor_support);
+  RUN_TEST(test_resync_requires_valid_support_for_each_pending_date_byte);
+  RUN_TEST(test_resync_checks_each_pending_date_support_once_only_when_needed);
+  RUN_TEST(test_recovery_failure_streak_is_independent_of_offline_latch);
+  RUN_TEST(test_read_ack_levels_and_release_on_clocks_18_and_27);
+  RUN_TEST(test_two_addressed_probes_share_lines_but_keep_independent_state);
+  RUN_TEST(test_e2_spec_version_address_frames_and_failures);
+  RUN_TEST(test_serial_number_exact_payload_guards_and_failures);
   RUN_TEST(test_requested_delay_bounds_match_independent_operation_examples);
   RUN_TEST(test_requested_delay_bounds_reject_selectors_counts_and_ranges_without_output);
   RUN_TEST(test_requested_delay_validation_agrees_with_begin_and_preserves_zero_waits);
@@ -4677,8 +5896,8 @@ int main() {
   RUN_TEST(test_retry_rechecks_idle_after_pause);
   RUN_TEST(test_high_byte_retry_preserves_latch_and_sticky_low_event);
   RUN_TEST(test_transfer_failure_survives_cleanup_stop_timeout);
-  RUN_TEST(test_failed_recover_clears_capabilities_and_latches_from_ready_or_degraded);
-  RUN_TEST(test_offline_replay_marks_message_and_preserves_original_diagnostics);
+  RUN_TEST(test_failed_recover_clears_capabilities_and_sets_offline_from_ready_or_degraded);
+  RUN_TEST(test_offline_session_keeps_the_last_error_and_goes_on);
   RUN_TEST(test_flash_stretch_config_boundaries);
   RUN_TEST(test_flash_write_stop_stretches_commit_and_verify);
   RUN_TEST(test_accepted_interval_low_byte_stop_failure_marks_dirty);
@@ -4688,7 +5907,7 @@ int main() {
   RUN_TEST(test_calibration_guards_reject_missing_or_malformed_support_without_writes);
   RUN_TEST(test_calibration_support_is_read_on_demand_and_independent);
   RUN_TEST(test_supported_calibration_helpers_preserve_full_value_ranges);
-  RUN_TEST(test_calibration_support_transfer_failures_preserve_outputs_and_latch_offline);
+  RUN_TEST(test_calibration_support_transfer_failures_preserve_outputs_and_count_each_call);
   RUN_TEST(test_calibration_payload_failures_do_not_publish_partial_values);
   RUN_TEST(test_malformed_feature_flags_fail_begin_and_recovery_closed);
   RUN_TEST(test_operating_mode_rejects_active_unadvertised_mode_bits);
@@ -4733,7 +5952,7 @@ int main() {
   RUN_TEST(test_checked_samples_preserve_known_and_unknown_sensor_codes_without_health_failure);
   RUN_TEST(test_checked_samples_skip_unadvertised_error_detail);
   RUN_TEST(test_checked_samples_keep_sensor_evidence_when_error_detail_transfer_fails);
-  RUN_TEST(test_checked_samples_require_initialized_session_and_respect_offline_latch);
+  RUN_TEST(test_checked_samples_require_initialized_session_and_go_on_while_offline);
   RUN_TEST(test_checked_samples_clear_reused_result_after_success_and_failure);
   RUN_TEST(test_checked_samples_reuse_frame_retry_limits_and_sticky_diagnostics);
   RUN_TEST(test_checked_samples_preserve_latched_word_when_high_byte_is_retried);
@@ -4743,8 +5962,8 @@ int main() {
   RUN_TEST(test_device_absent_probe_has_no_health_side_effect_tracked_read_fails);
   RUN_TEST(test_absent_sampling_burst_short_circuits_to_three_failures);
   RUN_TEST(test_custom_write_verify_mismatch_returns_precise_error);
-  RUN_TEST(test_offline_threshold_and_recover_after_replug);
-  RUN_TEST(test_failed_recovery_is_atomic_and_keeps_offline_latched);
+  RUN_TEST(test_offline_is_a_label_that_a_good_transfer_clears);
+  RUN_TEST(test_failed_recovery_is_atomic_and_sets_offline);
   RUN_TEST(test_recovery_refreshes_feature_cache_atomically);
   RUN_TEST(test_adjacent_register_pairs_assemble_in_low_high_order);
   RUN_TEST(test_interval_low_byte_write_failure_does_not_dirty);
@@ -4779,7 +5998,7 @@ int main() {
   RUN_TEST(test_auto_adjust_preflight_transfer_failure_does_not_write_or_dirty);
   RUN_TEST(test_uncertain_auto_adjust_resync_waits_for_idle_before_reading_calibration);
   RUN_TEST(test_resync_retains_pending_fields_when_their_support_disappears);
-  RUN_TEST(test_pending_auto_adjust_offline_resync_replays_transport_failure_without_io);
+  RUN_TEST(test_pending_auto_adjust_resync_needs_known_capabilities);
   return UNITY_END();
 }
 

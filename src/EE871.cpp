@@ -3,6 +3,7 @@
 
 #include "EE871/EE871.h"
 
+#include <cstring>
 #include <limits>
 
 namespace EE871 {
@@ -92,6 +93,10 @@ static Status waitSclHigh(const Config& cfg, uint32_t timeoutUs, uint32_t* elaps
   return Status::Ok();
 }
 
+static uint32_t idleBeforeStartUs(const Config& cfg) {
+  return cfg.startHoldUs < 100U ? 100U : cfg.startHoldUs;
+}
+
 static Status e2Start(const Config& cfg) {
   releaseBusLines(cfg);
   Status st = waitSclHigh(cfg, cfg.bitTimeoutUs, nullptr);
@@ -99,12 +104,20 @@ static Status e2Start(const Config& cfg) {
     releaseBusLines(cfg);
     return st;
   }
-  delayUs(cfg, cfg.startHoldUs, nullptr);
+  delayUs(cfg, idleBeforeStartUs(cfg), nullptr);
   if (!readSda(cfg)) {
     releaseBusLines(cfg);
     return Status::Error(Err::BUS_STUCK, "SDA stuck low before START");
   }
+  // START is the falling SDA edge while SCL is high. Without it nobody listens, and the missing
+  // ACK would look like an address that nobody uses.
+  bool isClockHigh = readScl(cfg);
   setSda(cfg, false);
+  isClockHigh = readScl(cfg) && isClockHigh;
+  if (!isClockHigh) {
+    releaseBusLines(cfg);
+    return Status::Error(Err::BUS_STUCK, "SCL fell before START");
+  }
   delayUs(cfg, cfg.startHoldUs, nullptr);
   if (readSda(cfg)) {
     releaseBusLines(cfg);
@@ -140,7 +153,16 @@ static Status e2Stop(const Config& cfg, uint32_t stretchTimeoutUs) {
     return st;
   }
   delayUs(cfg, cfg.stopHoldUs, nullptr);
+  if (!readScl(cfg)) {
+    releaseBusLines(cfg);
+    return Status::Error(Err::BUS_STUCK, "SCL fell during STOP");
+  }
   setSda(cfg, true);
+  if (!readScl(cfg)) {
+    releaseBusLines(cfg);
+    return Status::Error(Err::BUS_STUCK, "SCL fell during STOP");
+  }
+  // Flash programming can pull SCL low after the valid STOP edge.
   delayUs(cfg, cfg.stopHoldUs, nullptr);
   if (!readSda(cfg)) {
     releaseBusLines(cfg);
@@ -150,7 +172,7 @@ static Status e2Stop(const Config& cfg, uint32_t stretchTimeoutUs) {
 }
 
 static Status finishWithStop(const Config& cfg, const Status& transferStatus,
-                             uint8_t controlByte, Status* cleanupStatus = nullptr) {
+                             uint8_t controlByte, Status& cleanupError) {
   // AN1611-1 section 5 permits flash stretching for direct custom writes
   // (0x10 at address 0). Reads and volatile 0x50 pointer updates keep the
   // ordinary timeout, including cleanup after a transfer failure.
@@ -158,8 +180,9 @@ static Status finishWithStop(const Config& cfg, const Status& transferStatus,
       controlByte == cmd::makeControlWrite(cmd::MAIN_CUSTOM_WRITE, cfg.deviceAddress)
           ? cfg.flashStretchTimeoutUs : cfg.bitTimeoutUs;
   const Status stopStatus = e2Stop(cfg, stretchTimeoutUs);
-  if (cleanupStatus != nullptr) *cleanupStatus = stopStatus;
-  return transferStatus.ok() ? stopStatus : transferStatus;
+  if (transferStatus.ok()) return stopStatus;
+  cleanupError = stopStatus;
+  return transferStatus;
 }
 
 static bool permitsReadNackRetry(uint8_t controlByte) {
@@ -202,6 +225,16 @@ static Status writeBit(const Config& cfg, bool bit, uint32_t* elapsedUs) {
   return finishClockLow(cfg, elapsedUs);
 }
 
+// SDA counts only while SCL is high (E2 v4.1 section 2.2.1). False if SCL has already fallen.
+static bool sampleSda(const Config& cfg, bool& high, uint32_t* elapsedUs) {
+  const uint32_t sampleDelay = cfg.clockHighUs / 2;
+  delayUs(cfg, sampleDelay, elapsedUs);
+  high = readSda(cfg);
+  const bool valid = readScl(cfg);
+  delayUs(cfg, cfg.clockHighUs - sampleDelay, elapsedUs);
+  return valid;
+}
+
 static Status readBit(const Config& cfg, bool& bit, uint32_t* elapsedUs) {
   Status st = requireByteBudget(cfg, nominalBitTimeUs(cfg), elapsedUs);
   if (!st.ok()) {
@@ -216,10 +249,9 @@ static Status readBit(const Config& cfg, bool& bit, uint32_t* elapsedUs) {
   if (!st.ok()) {
     return st;
   }
-  const uint32_t sampleDelay = cfg.clockHighUs / 2;
-  delayUs(cfg, sampleDelay, elapsedUs);
-  bit = readSda(cfg);
-  delayUs(cfg, cfg.clockHighUs - sampleDelay, elapsedUs);
+  if (!sampleSda(cfg, bit, elapsedUs)) {
+    return Status::Error(Err::BUS_STUCK, "SCL fell during a data bit");
+  }
   return finishClockLow(cfg, elapsedUs);
 }
 
@@ -266,13 +298,14 @@ static Status readAck(const Config& cfg, bool& acked, uint32_t* elapsedUs,
   if (!st.ok()) {
     return st;
   }
-  const uint32_t sampleDelay = cfg.clockHighUs / 2;
-  delayUs(cfg, sampleDelay, elapsedUs);
-  acked = !readSda(cfg);  // ACK = SDA low
+  bool high = true;
+  if (!sampleSda(cfg, high, elapsedUs)) {
+    return Status::Error(Err::BUS_STUCK, "SCL fell during ACK");
+  }
+  acked = !high;  // ACK = SDA low
   if (sampled != nullptr) {
     *sampled = true;
   }
-  delayUs(cfg, cfg.clockHighUs - sampleDelay, elapsedUs);
   return finishClockLow(cfg, elapsedUs);
 }
 
@@ -421,6 +454,11 @@ Status EE871::operationTimingBound(const Config& config, OperationKind operation
   uint16_t writeWaits = 0;
   uint16_t intervalWaits = 0;
   uint16_t resets = 0;
+  // Each custom block needs two independent pointer and data passes.
+  const auto customBlocks = [&](uint16_t blocks, uint16_t bytes) {
+    pointers = static_cast<uint16_t>(2U * blocks);
+    reads = static_cast<uint16_t>(reads + 2U * bytes);
+  };
   switch (operation) {
     case OperationKind::CONTROL_READ:
       if (permitsReadNackRetry(cmd::makeControlRead(static_cast<uint8_t>(target), config.deviceAddress))) {
@@ -436,38 +474,41 @@ Status EE871::operationTimingBound(const Config& config, OperationKind operation
       pointers = 1;
       break;
     case OperationKind::CUSTOM_READ:
-      pointers = 1;
-      reads = static_cast<uint16_t>(count);
+      customBlocks(1, static_cast<uint16_t>(count));
       break;
     case OperationKind::CUSTOM_WRITE:
       if (target == cmd::CUSTOM_INTERVAL_L || target == cmd::CUSTOM_INTERVAL_H) {
         // Read the companion byte, then the same pair path as INTERVAL_WRITE.
-        pointers = 2; reads = 3; writes = 2; intervalWaits = 1;
+        customBlocks(2, 3); writes = 2; intervalWaits = 1;
       } else {
-        pointers = 1; reads = 1; writes = 1; writeWaits = 1;
+        customBlocks(1, 1); writes = 1; writeWaits = 1;
+        if (target == cmd::CUSTOM_BUS_ADDRESS) {
+          customBlocks(2, 1); ++reads; // writeBusAddress() also looks at the old and the new address.
+        }
       }
       break;
     case OperationKind::INTERVAL_WRITE:
-      pointers = 1; reads = 2; writes = 2; intervalWaits = 1;
+      customBlocks(1, 2); writes = 2; intervalWaits = 1;
       break;
     case OperationKind::CO2_ADJUSTMENT_READ:
-      pointers = 2; reads = 3; // Support byte, then offset/gain pair.
+      customBlocks(2, 3); // Support byte, then offset/gain pair.
       break;
     case OperationKind::CO2_CAL_POINTS_READ:
-      pointers = 2; reads = 5; // Support byte, then four adjustment-point bytes.
+      customBlocks(2, 5); // Support byte, then four adjustment-point bytes.
       break;
     case OperationKind::CO2_ADJUSTMENT_WRITE:
-      pointers = 3; reads = 3; writes = 2; writeWaits = 2;
+      customBlocks(3, 3); writes = 2; writeWaits = 2;
       break;
     case OperationKind::PART_NAME_WRITE:
-      pointers = reads = writes = writeWaits = cmd::CUSTOM_PART_NAME_LEN;
+      customBlocks(cmd::CUSTOM_PART_NAME_LEN, cmd::CUSTOM_PART_NAME_LEN);
+      writes = writeWaits = cmd::CUSTOM_PART_NAME_LEN;
       break;
     case OperationKind::AUTO_ADJUST_START:
-      pointers = 2; reads = 2; writes = 1; writeWaits = 1;
+      customBlocks(2, 2); writes = 1; writeWaits = 1;
       break;
     case OperationKind::BEGIN:
     case OperationKind::RECOVER:
-      resets = 1; pointers = 1; reads = 7; // Four identity and three capability bytes.
+      resets = 1; reads = 4; customBlocks(1, 3); // Identity, then capabilities.
       break;
     case OperationKind::PROBE:
       reads = 4;
@@ -478,13 +519,13 @@ Status EE871::operationTimingBound(const Config& config, OperationKind operation
     case OperationKind::PERSISTENT_RESYNC: {
       const uint16_t pointTargets = cmd::CUSTOM_CO2_POINT_U_H - cmd::CUSTOM_CO2_POINT_L_L + 1;
       // Interval(2), preflight idle(1), support(1), calibration(4), part name(16),
-      // every pending target, and fresh support for each adjustment-point target.
-      pointers = 5 + cmd::CUSTOM_MEMORY_SIZE + pointTargets;
-      reads = 8 + cmd::CUSTOM_PART_NAME_LEN + cmd::CUSTOM_MEMORY_SIZE + pointTargets;
+      // every pending target, support for each point target and both date groups.
+      const uint16_t singles = cmd::CUSTOM_MEMORY_SIZE + pointTargets + 2;
+      customBlocks(5 + singles, 8 + cmd::CUSTOM_PART_NAME_LEN + singles);
       break;
     }
     case OperationKind::CO2_CHECKED_SAMPLE:
-      retryableReads = 3; pointers = 1; reads = 1; // Value pair, status, optional error code.
+      retryableReads = 3; customBlocks(1, 1); // Value pair, status, optional error code.
       break;
     default:
       return Status::Error(Err::INVALID_PARAM, "Unknown operation kind");
@@ -492,7 +533,8 @@ Status EE871::operationTimingBound(const Config& config, OperationKind operation
 
   // Validated primitive fields are bounded well below uint64_t capacity. A byte
   // deadline already includes every setup/high/low phase; do not add them again.
-  const uint64_t start = config.bitTimeoutUs + 2ULL * config.startHoldUs + config.clockLowUs;
+  const uint64_t start = config.bitTimeoutUs + idleBeforeStartUs(config) +
+                         config.startHoldUs + config.clockLowUs;
   const uint64_t stopPhases = config.clockLowUs + uint64_t{kDataSetupUs} + 2ULL * config.stopHoldUs;
   const uint64_t ordinaryStop = stopPhases + config.bitTimeoutUs;
   const uint64_t flashStop = stopPhases + config.flashStretchTimeoutUs;
@@ -547,10 +589,7 @@ Status EE871::begin(const Config& config) {
   }
 
   Status st = _validateIdentityRaw();
-  if (!st.ok()) {
-    _resetStoppedState();
-    return st;
-  }
+  if (!st.ok()) return _stopAfterFailedBegin(st);
 
   // Read feature flags into locals so a partial read cannot update the cache.
   uint8_t operatingFunctions = 0;
@@ -558,17 +597,22 @@ Status EE871::begin(const Config& config) {
   uint8_t specialFeatures = 0;
   st = _readFeatureFlagsRaw(operatingFunctions, operatingModeSupport,
                             specialFeatures);
-  if (!st.ok()) {
-    _resetStoppedState();
-    return st;
-  }
+  if (!st.ok()) return _stopAfterFailedBegin(st);
   _operatingFunctions = operatingFunctions;
   _operatingModeSupport = operatingModeSupport;
   _specialFeatures = specialFeatures;
+  _capabilitiesKnown = true;
 
   _initialized = true;
   _driverState = DriverState::READY;
   return Status::Ok();
+}
+
+Status EE871::_stopAfterFailedBegin(const Status& st) {
+  const Status cleanup = _lastCleanupError;
+  _resetStoppedState();
+  _lastCleanupError = cleanup;
+  return st;
 }
 
 void EE871::tick(uint32_t nowMs) {
@@ -587,6 +631,7 @@ Status EE871::getSettings(SettingsSnapshot& out) const {
   out.operatingFunctions = _operatingFunctions;
   out.operatingModeSupport = _operatingModeSupport;
   out.specialFeatures = _specialFeatures;
+  out.capabilitiesKnown = _capabilitiesKnown;
   out.lastOkMs = _lastOkMs;
   out.lastErrorMs = _lastErrorMs;
   out.lastError = _lastError;
@@ -613,9 +658,11 @@ void EE871::_resetStoppedState() {
   _operatingFunctions = 0;
   _operatingModeSupport = 0;
   _specialFeatures = 0;
+  _capabilitiesKnown = false;
   _lastOkMs = 0;
   _lastErrorMs = 0;
   _lastError = Status::Ok();
+  _lastCleanupError = Status::Ok();
   _consecutiveFailures = 0;
   _totalFailures = 0;
   _totalSuccess = 0;
@@ -656,10 +703,22 @@ Status EE871::recover() {
   return _recoverTracked();
 }
 
+Status EE871::invalidateDeviceState() {
+  if (!_initialized) {
+    return Status::Error(Err::NOT_INITIALIZED, "Driver not initialized");
+  }
+  _operatingFunctions = 0;
+  _operatingModeSupport = 0;
+  _specialFeatures = 0;
+  _capabilitiesKnown = false;
+  return Status::Ok();
+}
+
 Status EE871::resyncPersistentConfig() {
   if (!_initialized) {
     return Status::Error(Err::NOT_INITIALIZED, "Driver not initialized");
   }
+  if (!_capabilitiesKnown) return _missingFeature("");
 
   uint16_t interval = 0;
   Status st = readMeasurementInterval(interval);
@@ -709,6 +768,8 @@ Status EE871::resyncPersistentConfig() {
 
   // Re-read every uncertain target before clearing any of them. The bitmap
   // also covers raw customWrite targets and multiple failures in one session.
+  bool globalDateChecked = false;
+  bool co2DateChecked = false;
   for (uint16_t address = 0; address < cmd::CUSTOM_MEMORY_SIZE; ++address) {
     if ((_pendingPersistentReads[address / 8] & (1U << (address % 8))) == 0U) {
       continue;
@@ -723,9 +784,24 @@ Status EE871::resyncPersistentConfig() {
         return st;
       }
     }
+    if (address == cmd::CUSTOM_CO2_INTERVAL_FACTOR && !hasSpecificInterval()) {
+      return _missingFeature("Specific interval not supported");
+    }
+    if (!globalDateChecked && address >= cmd::CUSTOM_GLOBAL_ADJUSTMENT_DATE &&
+        address < cmd::CUSTOM_GLOBAL_ADJUSTMENT_DATE + cmd::ADJUSTMENT_DATE_LEN) {
+      st = _requireDateSupport(cmd::CUSTOM_GLOBAL_ADJUSTMENT_DATE);
+      if (!st.ok()) return st;
+      globalDateChecked = true;
+    }
+    if (!co2DateChecked && address >= cmd::CUSTOM_CO2_ADJUSTMENT_DATE &&
+        address < cmd::CUSTOM_CO2_ADJUSTMENT_DATE + cmd::ADJUSTMENT_DATE_LEN) {
+      st = _requireDateSupport(cmd::CUSTOM_CO2_ADJUSTMENT_DATE);
+      if (!st.ok()) return st;
+      co2DateChecked = true;
+    }
     if (address >= cmd::CUSTOM_PART_NAME_START &&
         address < cmd::CUSTOM_PART_NAME_START + cmd::CUSTOM_PART_NAME_LEN && !hasPartName()) {
-      return Status::Error(Err::NOT_SUPPORTED, "Pending part name not supported");
+      return _missingFeature("Pending part name not supported");
     }
     uint8_t value = 0;
     if (address == cmd::CUSTOM_OPERATING_MODE) {
@@ -807,7 +883,10 @@ Status EE871::setCustomPointer(uint16_t address) {
 }
 
 Status EE871::customRead(uint8_t address, uint8_t& data) {
-  return customRead(address, &data, 1);
+  uint8_t value = 0;
+  const Status st = customRead(address, &value, 1);
+  if (st.ok()) data = value;
+  return st;
 }
 
 Status EE871::customRead(uint8_t address, uint8_t* buf, size_t len) {
@@ -822,18 +901,11 @@ Status EE871::customRead(uint8_t address, uint8_t* buf, size_t len) {
   if (len > maxLen) {
     return Status::Error(Err::OUT_OF_RANGE, "Read exceeds custom memory map");
   }
-  Status st = setCustomPointer(address);
-  if (!st.ok()) {
-    return st;
-  }
-
-  for (size_t i = 0; i < len; ++i) {
-    st = readControlByte(cmd::MAIN_CUSTOM_PTR, buf[i]);
-    if (!st.ok()) {
-      return st;
-    }
-  }
-  return Status::Ok();
+  // The first pass has its own memory, so the caller's buffer changes only after success.
+  uint8_t bytes[cmd::CUSTOM_MEMORY_SIZE];
+  const Status st = _readCustomConfirmed(address, bytes, len, CustomReadMode::TRACKED);
+  if (st.ok()) std::memcpy(buf, bytes, len);
+  return st;
 }
 
 Status EE871::customWrite(uint8_t address, uint8_t value) {
@@ -897,19 +969,42 @@ Status EE871::_finishPersistentOperation(const Status& st) {
 }
 
 Status EE871::_readPersistentBack(uint8_t address, uint8_t* data, uint8_t length) {
-  Status st = setCustomPointer(address);
-  if (!st.ok()) return st;
-  for (uint8_t i = 0; i < length; ++i) {
-    st = readControlByte(cmd::MAIN_CUSTOM_PTR, data[i]);
+  return _readCustomConfirmed(address, data, length, CustomReadMode::READBACK);
+}
+
+Status EE871::_readCustomConfirmed(uint8_t address, uint8_t* data, size_t length,
+                                   CustomReadMode mode) {
+  // E2 v4.1 section 2.3.2 places the pointer ACK before checksum validation.
+  // Select the block independently on each pass. data holds pass one.
+  const uint8_t pointer = cmd::makeControlWrite(cmd::MAIN_CUSTOM_PTR, _config.deviceAddress);
+  const uint8_t read = cmd::makeControlRead(cmd::MAIN_CUSTOM_PTR, _config.deviceAddress);
+  const bool raw = mode == CustomReadMode::RAW;
+  for (uint8_t pass = 0; pass < 2; ++pass) {
+    Status st = raw ? _writeCommandRaw(pointer, 0, address)
+                    : _writeCommandTracked(pointer, 0, address);
     if (!st.ok()) return st;
-    // A changed output alone is not evidence: the read must pass PEC and STOP.
-    const uint8_t index = address + i - _lastPersistentOperation.startAddress;
-    const uint16_t bit = static_cast<uint16_t>(uint32_t{1} << index);
-    _lastPersistentOperation.observed[index] = data[i];
-    _lastPersistentOperation.observedValidMask |= bit;
-    if ((_lastPersistentOperation.requestedValidMask & bit) != 0 &&
-        data[i] == _lastPersistentOperation.requested[index]) {
-      _lastPersistentOperation.matchedMask |= bit;
+    for (size_t i = 0; i < length; ++i) {
+      uint8_t value = 0;
+      st = raw ? _readControlByteRaw(read, value) : _readControlByteTracked(read, value);
+      if (!st.ok()) return st;
+      if (pass == 0) {
+        data[i] = value;
+        continue;
+      }
+      if (value != data[i]) {
+        const int32_t detail = (static_cast<int32_t>(address + i) << 8) | value;
+        return Status::Error(Err::E2_ERROR, "Custom read not confirmed", detail);
+      }
+      if (mode == CustomReadMode::READBACK) {
+        const size_t index = address + i - _lastPersistentOperation.startAddress;
+        const uint16_t bit = static_cast<uint16_t>(uint32_t{1} << index);
+        _lastPersistentOperation.observed[index] = value;
+        _lastPersistentOperation.observedValidMask |= bit;
+        if ((_lastPersistentOperation.requestedValidMask & bit) != 0 &&
+            value == _lastPersistentOperation.requested[index]) {
+          _lastPersistentOperation.matchedMask |= bit;
+        }
+      }
     }
   }
   return Status::Ok();
@@ -955,7 +1050,7 @@ Status EE871::_writeMeasurementInterval(uint16_t intervalDeciSeconds) {
                          intervalDeciSeconds);
   }
   if (!hasGlobalInterval()) {
-    return Status::Error(Err::NOT_SUPPORTED, "Global interval not supported");
+    return _missingFeature("Global interval not supported");
   }
 
   const uint8_t control = cmd::makeControlWrite(cmd::MAIN_CUSTOM_WRITE, _config.deviceAddress);
@@ -987,24 +1082,28 @@ Status EE871::_writeMeasurementInterval(uint16_t intervalDeciSeconds) {
 }
 
 Status EE871::readGroup(uint16_t& group) {
-  Status st = readU16(cmd::MAIN_TYPE_LO, cmd::MAIN_TYPE_HI, group);
+  uint16_t value = 0;
+  Status st = readU16(cmd::MAIN_TYPE_LO, cmd::MAIN_TYPE_HI, value);
   if (!st.ok()) {
     return st;
   }
-  if (group != cmd::SENSOR_GROUP_ID) {
-    return Status::Error(Err::NOT_SUPPORTED, "Unexpected group id", group);
+  if (value != cmd::SENSOR_GROUP_ID) {
+    return Status::Error(Err::NOT_SUPPORTED, "Unexpected group id", value);
   }
+  group = value;
   return Status::Ok();
 }
 
 Status EE871::readSubgroup(uint8_t& subgroup) {
-  Status st = readControlByte(cmd::MAIN_TYPE_SUB, subgroup);
+  uint8_t value = 0;
+  Status st = readControlByte(cmd::MAIN_TYPE_SUB, value);
   if (!st.ok()) {
     return st;
   }
-  if (subgroup != cmd::SENSOR_SUBGROUP_ID) {
-    return Status::Error(Err::NOT_SUPPORTED, "Unexpected subgroup id", subgroup);
+  if (value != cmd::SENSOR_SUBGROUP_ID) {
+    return Status::Error(Err::NOT_SUPPORTED, "Unexpected subgroup id", value);
   }
+  subgroup = value;
   return Status::Ok();
 }
 
@@ -1021,7 +1120,7 @@ Status EE871::readErrorCode(uint8_t& code) {
     return Status::Error(Err::NOT_INITIALIZED, "Driver not initialized");
   }
   if (!hasErrorCode()) {
-    return Status::Error(Err::NOT_SUPPORTED, "Error code not supported");
+    return _missingFeature("Error code not supported");
   }
   return customRead(cmd::CUSTOM_ERROR_CODE, code);
 }
@@ -1059,17 +1158,22 @@ Status EE871::_readCo2Sample(bool fast, Co2ReadResult& out) {
   }
   out.statusByte = status;
   out.statusValid = true;
+  if ((status & cmd::STATUS_RESERVED_MASK) != 0U) {
+    return Status::Error(Err::OUT_OF_RANGE, "Invalid status bits", status);
+  }
   out.co2Error = hasCo2Error(status);
   if (out.co2Error) {
     if (hasErrorCode()) {
       uint8_t code = 0;
       out.errorCodeReadAttempted = true;
       out.errorCodeReadStatus = readErrorCode(code);
-      if (!out.errorCodeReadStatus.ok()) {
+      // The probe can change this register between the two passes. That is no bus fault.
+      const bool changed = out.errorCodeReadStatus.code == Err::E2_ERROR;
+      if (!out.errorCodeReadStatus.ok() && !changed) {
         return out.errorCodeReadStatus;
       }
       out.errorCode = code;
-      out.errorCodeValid = true;
+      out.errorCodeValid = !changed;
     }
     return Status::Error(Err::CO2_SENSOR_ERROR, "CO2 sensor status error",
                          out.errorCodeValid ? out.errorCode : out.statusByte);
@@ -1126,7 +1230,7 @@ Status EE871::readSerialNumber(uint8_t* buf) {
     return Status::Error(Err::INVALID_PARAM, "Null buffer");
   }
   if (!hasSerialNumber()) {
-    return Status::Error(Err::NOT_SUPPORTED, "Serial number not supported");
+    return _missingFeature("Serial number not supported");
   }
   return customRead(cmd::CUSTOM_SERIAL_START, buf, cmd::CUSTOM_SERIAL_LEN);
 }
@@ -1139,7 +1243,7 @@ Status EE871::readPartName(uint8_t* buf) {
     return Status::Error(Err::INVALID_PARAM, "Null buffer");
   }
   if (!hasPartName()) {
-    return Status::Error(Err::NOT_SUPPORTED, "Part name not supported");
+    return _missingFeature("Part name not supported");
   }
   return customRead(cmd::CUSTOM_PART_NAME_START, buf, cmd::CUSTOM_PART_NAME_LEN);
 }
@@ -1154,7 +1258,7 @@ Status EE871::writePartName(const uint8_t* buf) {
     return _finishPersistentOperation(Status::Error(Err::INVALID_PARAM, "Null buffer"));
   }
   if (!hasPartName()) {
-    return _finishPersistentOperation(Status::Error(Err::NOT_SUPPORTED, "Part name not supported"));
+    return _finishPersistentOperation(_missingFeature("Part name not supported"));
   }
   // Preserve precondition rejection without accessing the caller's buffer.
   for (uint8_t i = 0; i < cmd::CUSTOM_PART_NAME_LEN; ++i) {
@@ -1188,9 +1292,26 @@ Status EE871::writeBusAddress(uint8_t address) {
     return _finishPersistentOperation(Status::Error(Err::OUT_OF_RANGE, "Address must be 0-7", address));
   }
   if (!hasAddressConfig()) {
-    return _finishPersistentOperation(Status::Error(Err::NOT_SUPPORTED, "Address config not supported"));
+    return _finishPersistentOperation(_missingFeature("Address config not supported"));
   }
-  return _finishPersistentOperation(_customWriteDirect(cmd::CUSTOM_BUS_ADDRESS, address));
+  // Still reachable here? This also uses up the custom pointer: with a fresh one the probe
+  // acknowledges the next control byte for any address.
+  uint8_t stored = 0;
+  Status st = customRead(cmd::CUSTOM_BUS_ADDRESS, stored);
+  if (st.ok() && address != _config.deviceAddress) st = _requireFreeAddress(address);
+  if (st.ok()) st = _customWriteDirect(cmd::CUSTOM_BUS_ADDRESS, address);
+  return _finishPersistentOperation(st);
+}
+
+Status EE871::_requireFreeAddress(uint8_t address) {
+  uint8_t value = 0;
+  ReadAttemptInfo attempt;
+  const Status st = _readControlByteRaw(cmd::makeControlRead(cmd::MAIN_TYPE_LO, address), value, &attempt);
+  if (attempt.controlNack) return attempt.stopStatus;
+  if (st.ok() || st.code == Err::PEC_MISMATCH) {
+    return Status::Error(Err::ADDRESS_IN_USE, "Another device answers at the new address", address);
+  }
+  return st;
 }
 
 // ============================================================================
@@ -1209,7 +1330,12 @@ Status EE871::readMeasurementInterval(uint16_t& intervalDeciSeconds) {
 }
 
 Status EE871::readCo2IntervalFactor(int8_t& factor) {
-  // Factor can always be read, guard only applies to write
+  if (!_initialized) {
+    return Status::Error(Err::NOT_INITIALIZED, "Driver not initialized");
+  }
+  if (!hasSpecificInterval()) {
+    return _missingFeature("Specific interval not supported");
+  }
   uint8_t raw = 0;
   Status st = customRead(cmd::CUSTOM_CO2_INTERVAL_FACTOR, raw);
   if (!st.ok()) {
@@ -1227,7 +1353,7 @@ Status EE871::writeCo2IntervalFactor(int8_t factor) {
     return _finishPersistentOperation(Status::Error(Err::NOT_INITIALIZED, "Driver not initialized"));
   }
   if (!hasSpecificInterval()) {
-    return _finishPersistentOperation(Status::Error(Err::NOT_SUPPORTED, "Specific interval not supported"));
+    return _finishPersistentOperation(_missingFeature("Specific interval not supported"));
   }
   return _finishPersistentOperation(_customWriteDirect(cmd::CUSTOM_CO2_INTERVAL_FACTOR, raw));
 }
@@ -1247,7 +1373,7 @@ Status EE871::writeCo2Filter(uint8_t filter) {
     return _finishPersistentOperation(Status::Error(Err::NOT_INITIALIZED, "Driver not initialized"));
   }
   if (!hasFilterConfig()) {
-    return _finishPersistentOperation(Status::Error(Err::NOT_SUPPORTED, "Filter config not supported"));
+    return _finishPersistentOperation(_missingFeature("Filter config not supported"));
   }
   return _finishPersistentOperation(_customWriteDirect(cmd::CUSTOM_FILTER_CO2, filter));
 }
@@ -1257,7 +1383,7 @@ Status EE871::readOperatingMode(uint8_t& mode) {
     return Status::Error(Err::NOT_INITIALIZED, "Driver not initialized");
   }
   if (!hasLowPowerMode() && !hasE2Priority()) {
-    return Status::Error(Err::NOT_SUPPORTED, "Operating mode not supported");
+    return _missingFeature("Operating mode not supported");
   }
 
   uint8_t value = 0;
@@ -1269,10 +1395,10 @@ Status EE871::readOperatingMode(uint8_t& mode) {
     return Status::Error(Err::OUT_OF_RANGE, "Invalid operating mode bits", value);
   }
   if ((value & cmd::OPERATING_MODE_MEASUREMODE_MASK) != 0U && !hasLowPowerMode()) {
-    return Status::Error(Err::NOT_SUPPORTED, "Low power mode not supported", value);
+    return _missingFeature("Low power mode not supported", value);
   }
   if ((value & cmd::OPERATING_MODE_E2_PRIORITY_MASK) != 0U && !hasE2Priority()) {
-    return Status::Error(Err::NOT_SUPPORTED, "E2 priority not supported", value);
+    return _missingFeature("E2 priority not supported", value);
   }
   mode = value;
   return Status::Ok();
@@ -1288,14 +1414,14 @@ Status EE871::writeOperatingMode(uint8_t mode) {
     return _finishPersistentOperation(Status::Error(Err::OUT_OF_RANGE, "Invalid mode bits", mode));
   }
   if (!hasLowPowerMode() && !hasE2Priority()) {
-    return _finishPersistentOperation(Status::Error(Err::NOT_SUPPORTED, "Operating mode not supported"));
+    return _finishPersistentOperation(_missingFeature("Operating mode not supported"));
   }
   // Check if requested mode bits are supported
   if ((mode & cmd::OPERATING_MODE_MEASUREMODE_MASK) && !hasLowPowerMode()) {
-    return _finishPersistentOperation(Status::Error(Err::NOT_SUPPORTED, "Low power mode not supported"));
+    return _finishPersistentOperation(_missingFeature("Low power mode not supported"));
   }
   if ((mode & cmd::OPERATING_MODE_E2_PRIORITY_MASK) && !hasE2Priority()) {
-    return _finishPersistentOperation(Status::Error(Err::NOT_SUPPORTED, "E2 priority not supported"));
+    return _finishPersistentOperation(_missingFeature("E2 priority not supported"));
   }
   return _finishPersistentOperation(_customWriteDirect(cmd::CUSTOM_OPERATING_MODE, mode));
 }
@@ -1309,7 +1435,7 @@ Status EE871::readAutoAdjustStatus(bool& running) {
     return Status::Error(Err::NOT_INITIALIZED, "Driver not initialized");
   }
   if (!hasAutoAdjust()) {
-    return Status::Error(Err::NOT_SUPPORTED, "Auto adjust not supported");
+    return _missingFeature("Auto adjust not supported");
   }
   uint8_t raw = 0;
   Status st = customRead(cmd::CUSTOM_AUTO_ADJUST, raw);
@@ -1408,6 +1534,20 @@ Status EE871::readCo2CalPoints(uint16_t& lower, uint16_t& upper) {
   }
   lower = static_cast<uint16_t>(buf[0]) | (static_cast<uint16_t>(buf[1]) << 8);
   upper = static_cast<uint16_t>(buf[2]) | (static_cast<uint16_t>(buf[3]) << 8);
+  return Status::Ok();
+}
+
+Status EE871::_requireDateSupport(uint8_t start) {
+  if (start == cmd::CUSTOM_CO2_ADJUSTMENT_DATE) {
+    return _requireCo2AdjustmentSupport(cmd::CUSTOM_CO2_DATE_SUPPORT);
+  }
+  uint8_t flags = 0;
+  const Status st = customRead(cmd::CUSTOM_GLOBAL_DATE_SUPPORT, flags);
+  if (!st.ok()) return st;
+  if (flags != cmd::GLOBAL_DATE_MASK) {
+    const int32_t detail = (static_cast<int32_t>(cmd::CUSTOM_GLOBAL_DATE_SUPPORT) << 8) | flags;
+    return Status::Error(Err::NOT_SUPPORTED, "Global adjustment date not supported", detail);
+  }
   return Status::Ok();
 }
 
@@ -1517,6 +1657,9 @@ Status EE871::_validateIdentityRaw() {
   if (!st.ok()) {
     return st;
   }
+  if ((availableMeasurements & cmd::AVAILABLE_MEAS_RESERVED_MASK) != 0U) {
+    return Status::Error(Err::NOT_SUPPORTED, "Invalid availability bits", availableMeasurements);
+  }
   if ((availableMeasurements & cmd::AVAILABLE_MEAS_MASK) == 0U) {
     return Status::Error(Err::NOT_SUPPORTED, "CO2 measurement not available",
                          availableMeasurements);
@@ -1543,23 +1686,10 @@ Status EE871::_requireCo2AdjustmentSupport(uint8_t address) {
 Status EE871::_readFeatureFlagsRaw(uint8_t& operatingFunctions,
                                    uint8_t& operatingModeSupport,
                                    uint8_t& specialFeatures) {
-  const uint8_t pointerControl =
-      cmd::makeControlWrite(cmd::MAIN_CUSTOM_PTR, _config.deviceAddress);
-  Status st = _writeCommandRaw(pointerControl, 0x00,
-                               cmd::CUSTOM_OPERATING_FUNCTIONS);
-  if (!st.ok()) {
-    return st;
-  }
-
-  const uint8_t readControl =
-      cmd::makeControlRead(cmd::MAIN_CUSTOM_PTR, _config.deviceAddress);
   uint8_t flags[3] = {};
-  for (uint8_t& flag : flags) {
-    st = _readControlByteRaw(readControl, flag);
-    if (!st.ok()) {
-      return st;
-    }
-  }
+  const Status st = _readCustomConfirmed(cmd::CUSTOM_OPERATING_FUNCTIONS, flags,
+                                        sizeof(flags), CustomReadMode::RAW);
+  if (!st.ok()) return st;
   static constexpr uint8_t RESERVED_MASKS[] = {
       cmd::OPERATING_FUNCTIONS_RESERVED_MASK,
       cmd::MODE_SUPPORT_RESERVED_MASK,
@@ -1593,21 +1723,20 @@ Status EE871::_recoverTracked() {
     _operatingFunctions = operatingFunctions;
     _operatingModeSupport = operatingModeSupport;
     _specialFeatures = specialFeatures;
+    _capabilitiesKnown = true;
   } else {
-    _operatingFunctions = 0;
-    _operatingModeSupport = 0;
-    _specialFeatures = 0;
-    // A failed compatibility check must require another explicit recovery.
-    if (_consecutiveFailures < _config.offlineThreshold) {
-      _consecutiveFailures = _config.offlineThreshold;
-    }
+    (void)invalidateDeviceState();
   }
-  return _updateHealth(st);
+  _updateHealth(st);
+  if (!st.ok()) _driverState = DriverState::OFFLINE;
+  return st;
 }
 
-Status EE871::_offlineStatus() const {
-  return Status::Error(_lastError.ok() ? Err::E2_ERROR : _lastError.code,
-                       "Driver offline; call recover()", _lastError.detail);
+Status EE871::_missingFeature(const char* text, int32_t detail) const {
+  if (!_capabilitiesKnown) {
+    return Status::Error(Err::STATE_UNKNOWN, "Capabilities unknown; call recover()");
+  }
+  return Status::Error(Err::NOT_SUPPORTED, text, detail);
 }
 
 Status EE871::_readControlByteRaw(uint8_t controlByte, uint8_t& data,
@@ -1621,51 +1750,51 @@ Status EE871::_readControlByteRaw(uint8_t controlByte, uint8_t& data,
   uint32_t elapsedUs = 0;
   st = writeByte(_config, controlByte, &elapsedUs);
   if (!st.ok()) {
-    return finishWithStop(_config, st, controlByte);
+    return finishWithStop(_config, st, controlByte, _lastCleanupError);
   }
 
   bool acked = false;
   st = readAck(_config, acked, &elapsedUs);
   if (!st.ok()) {
-    return finishWithStop(_config, st, controlByte);
+    return finishWithStop(_config, st, controlByte, _lastCleanupError);
   }
   if (!acked) {
-    if (attempt != nullptr) attempt->controlNack = true;
-    return finishWithStop(_config, Status::Error(Err::NACK, "Control byte NACK"),
-                          controlByte, attempt != nullptr ? &attempt->stopStatus : nullptr);
+    st = finishWithStop(_config, Status::Error(Err::NACK, "Control byte NACK"), controlByte, _lastCleanupError);
+    if (attempt != nullptr) *attempt = {true, _lastCleanupError};
+    return st;
   }
 
+  uint8_t value = 0;
   elapsedUs = 0;
-  st = readByte(_config, data, &elapsedUs);
+  st = readByte(_config, value, &elapsedUs);
   if (!st.ok()) {
-    return finishWithStop(_config, st, controlByte);
+    return finishWithStop(_config, st, controlByte, _lastCleanupError);
   }
   st = sendAck(_config, true, &elapsedUs);
   if (!st.ok()) {
-    return finishWithStop(_config, st, controlByte);
+    return finishWithStop(_config, st, controlByte, _lastCleanupError);
   }
 
   uint8_t pec = 0;
   elapsedUs = 0;
   st = readByte(_config, pec, &elapsedUs);
   if (!st.ok()) {
-    return finishWithStop(_config, st, controlByte);
+    return finishWithStop(_config, st, controlByte, _lastCleanupError);
   }
   st = sendAck(_config, false, &elapsedUs);
   if (!st.ok()) {
-    return finishWithStop(_config, st, controlByte);
+    return finishWithStop(_config, st, controlByte, _lastCleanupError);
   }
 
-  const uint8_t expected = calcPecRead(controlByte, data);
-  return finishWithStop(_config, pec == expected
+  const uint8_t expected = calcPecRead(controlByte, value);
+  st = finishWithStop(_config, pec == expected
       ? Status::Ok() : Status::Error(Err::PEC_MISMATCH, "PEC mismatch", pec),
-      controlByte);
+      controlByte, _lastCleanupError);
+  if (st.ok()) data = value;
+  return st;
 }
 
 Status EE871::_readControlByteTracked(uint8_t controlByte, uint8_t& data) {
-  if (_driverState == DriverState::OFFLINE) {
-    return _offlineStatus();
-  }
   if (!permitsReadNackRetry(controlByte)) {
     return _updateHealth(_readControlByteRaw(controlByte, data));
   }
@@ -1755,44 +1884,44 @@ Status EE871::_writeCommandRaw(uint8_t controlByte, uint8_t addressByte, uint8_t
   uint32_t elapsedUs = 0;
   st = writeByte(_config, controlByte, &elapsedUs);
   if (!st.ok()) {
-    return finishWithStop(_config, st, controlByte);
+    return finishWithStop(_config, st, controlByte, _lastCleanupError);
   }
   bool acked = false;
   st = readAck(_config, acked, &elapsedUs);
   if (!st.ok()) {
-    return finishWithStop(_config, st, controlByte);
+    return finishWithStop(_config, st, controlByte, _lastCleanupError);
   }
   if (!acked) {
     return finishWithStop(_config, Status::Error(Err::NACK, "Control byte NACK"),
-                          controlByte);
+                          controlByte, _lastCleanupError);
   }
 
   elapsedUs = 0;
   st = writeByte(_config, addressByte, &elapsedUs);
   if (!st.ok()) {
-    return finishWithStop(_config, st, controlByte);
+    return finishWithStop(_config, st, controlByte, _lastCleanupError);
   }
   st = readAck(_config, acked, &elapsedUs);
   if (!st.ok()) {
-    return finishWithStop(_config, st, controlByte);
+    return finishWithStop(_config, st, controlByte, _lastCleanupError);
   }
   if (!acked) {
     return finishWithStop(_config, Status::Error(Err::NACK, "Address byte NACK"),
-                          controlByte);
+                          controlByte, _lastCleanupError);
   }
 
   elapsedUs = 0;
   st = writeByte(_config, dataByte, &elapsedUs);
   if (!st.ok()) {
-    return finishWithStop(_config, st, controlByte);
+    return finishWithStop(_config, st, controlByte, _lastCleanupError);
   }
   st = readAck(_config, acked, &elapsedUs);
   if (!st.ok()) {
-    return finishWithStop(_config, st, controlByte);
+    return finishWithStop(_config, st, controlByte, _lastCleanupError);
   }
   if (!acked) {
     return finishWithStop(_config, Status::Error(Err::NACK, "Data byte NACK"),
-                          controlByte);
+                          controlByte, _lastCleanupError);
   }
 
   const uint8_t pec = calcPecWrite(controlByte, addressByte, dataByte);
@@ -1804,7 +1933,7 @@ Status EE871::_writeCommandRaw(uint8_t controlByte, uint8_t addressByte, uint8_t
   }
   st = writeByte(_config, pec, &elapsedUs);
   if (!st.ok()) {
-    return finishWithStop(_config, st, controlByte);
+    return finishWithStop(_config, st, controlByte, _lastCleanupError);
   }
   bool ackSampled = false;
   st = readAck(_config, acked, &elapsedUs, &ackSampled);
@@ -1812,19 +1941,16 @@ Status EE871::_writeCommandRaw(uint8_t controlByte, uint8_t addressByte, uint8_t
     *effect = acked ? PersistentEffect::ACKNOWLEDGED : PersistentEffect::NONE;
   }
   if (!st.ok()) {
-    return finishWithStop(_config, st, controlByte);
+    return finishWithStop(_config, st, controlByte, _lastCleanupError);
   }
   if (!acked) {
-    return finishWithStop(_config, Status::Error(Err::NACK, "PEC NACK"), controlByte);
+    return finishWithStop(_config, Status::Error(Err::NACK, "PEC NACK"), controlByte, _lastCleanupError);
   }
 
-  return finishWithStop(_config, Status::Ok(), controlByte);
+  return finishWithStop(_config, Status::Ok(), controlByte, _lastCleanupError);
 }
 
 Status EE871::_writeCommandTracked(uint8_t controlByte, uint8_t addressByte, uint8_t dataByte) {
-  if (_driverState == DriverState::OFFLINE) {
-    return _offlineStatus();
-  }
   PersistentEffect effect = PersistentEffect::NONE;
   Status st = _writeCommandRaw(controlByte, addressByte, dataByte, &effect);
   if (controlByte == cmd::makeControlWrite(cmd::MAIN_CUSTOM_WRITE, _config.deviceAddress)) {
@@ -1857,9 +1983,10 @@ Status EE871::_updateHealth(const Status& st) {
     if (_consecutiveFailures != std::numeric_limits<uint8_t>::max()) {
       _consecutiveFailures++;
     }
+    // Only a success ends OFFLINE, also the one of a failed recover() below the threshold.
     if (_consecutiveFailures >= _config.offlineThreshold) {
       _driverState = DriverState::OFFLINE;
-    } else {
+    } else if (_driverState != DriverState::OFFLINE) {
       _driverState = DriverState::DEGRADED;
     }
   }

@@ -37,7 +37,7 @@ Representative coverage in the [native suite](https://github.com/janhavelka/EE87
 | Cooperative waits preserve requested totals and ordering | `test_maintenance_wait_callbacks_cover_slice_boundaries_and_order` |
 | Resync proves coherence, not the requested write outcome | `test_interval_partial_write_resync_proves_coherence_not_requested_value` |
 | Timing bounds cover every pending target | `test_requested_delay_resync_bound_covers_no_targets_and_all_256_targets` |
-| Recovery is atomic and OFFLINE remains latched | `test_failed_recovery_is_atomic_and_keeps_offline_latched` |
+| Recovery is atomic and a failed one sets OFFLINE | `test_failed_recovery_is_atomic_and_sets_offline` |
 | Synchronization consumes a complete dirty reply before the first command | `test_cli_sync_requires_a_complete_dirty_frame`, `test_main_keeps_sync_reply_out_of_version` |
 | Soak retries require an unambiguous, fully framed NACK | `test_soak_missing_prompt_never_retries`, `test_soak_framed_nack_retry_outcomes`, `test_soak_conflicting_diagnostics_never_pass` |
 | HIL preserves failure reports, partial output and the primary verdict | `test_main_reports_open_and_sync_failures`, `test_main_reports_command_and_close_failures`, `test_main_preserves_interrupted_dynamic_write`, `test_main_interrupted_close_keeps_primary_verdict` |

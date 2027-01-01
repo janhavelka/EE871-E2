@@ -94,9 +94,22 @@ From the E2 spec (bit transfer description):
 - Wait **>= 4 us**
 - Then pull **CLK LOW** to begin shifting the first data bit (MSB first)
 
+The driver waits `max(startHoldUs, 100)` us after observing CLK high
+before pulling DATA low. It then waits `startHoldUs`. This preserves
+the minimum clock-high time between frames even with 4 us holds
+(E2 v4.1 pp. 4–5). CLK must be high immediately before and after the DATA
+edge, else the probe has seen no START and the driver returns `BUS_STUCK`.
+
+At STOP the driver checks CLK immediately before and after releasing DATA.
+A low sample releases both lines and returns `BUS_STUCK` unless an earlier
+error takes precedence. The STOP helper makes no further CLK check after
+the final hold. Flash programming can extend CLK low then.
+
 ### 3.3 Bit validity / sampling
 - Data must be **stable during the HIGH phase of CLK**
 - DATA transitions are allowed only during **CLK LOW**, except START/STOP.
+- The driver samples DATA in the middle of the high phase. If CLK is low then,
+  the level means nothing and the call returns `BUS_STUCK`.
 
 ### 3.4 Clock stretching ("Clock Low Extension")
 The slave may hold CLK LOW:
@@ -134,7 +147,9 @@ cleanup also contributes STOP. Reset reserves nine flash-tolerant releases and
 one flash-tolerant STOP. Quiet-wait slices retain their exact configured sum.
 
 Default bounds are 155,610 us per ordinary read, 190,610 us per volatile
-pointer write, and 3,502,110 us per reset. Each allowed control-NACK retry adds
+pointer write, and 3,502,110 us per reset. A confirmed single custom byte
+requires two pointer frames and two reads, bounded by 692,440 us with
+defaults. Each allowed control-NACK retry adds
 at most 85,610 us plus its fixed 1,000 us pause to an eligible final read;
 identity/custom reads and writes do not acquire retries. Compound selectors
 include support checks, readback, the checked sample's possible error-detail
@@ -143,6 +158,32 @@ the conservative supported path. Callback execution and optional callback
 overhead, scheduler preemption and latency are outside the sum; applications
 own those additional bounds for any wall-clock admission decision. No measured
 electrical timing, sensor readiness or completed calibration is implied.
+
+### 3.6 Time per call
+
+A call blocks for this time at the default clock (100 us low, 100 us high),
+without clock stretching and GPIO time. Custom memory is read twice, so these
+calls need twice the frames. The upper limits are in the
+[README](../README.md#programmatic-requested-delay-bounds).
+
+| Call | Frames | Time |
+| --- | ---: | ---: |
+| `readStatus()` | 1 | 6 ms |
+| `readCo2Fast()`, `readCo2Average()` | 2 | 13 ms |
+| `readCo2FastSample()`, `readCo2AverageSample()` | 3 | 19 ms |
+| The same when the probe reports an error, with the error code | 7 | 48 ms |
+| `probe()` | 4 | 25 ms |
+| `begin()` on a free bus | 12 | 79 ms |
+| `recover()`, with a bus reset | 12 | 81 ms |
+| `customRead()` of 1, 2, 16 or 256 bytes | 4, 6, 34, 514 | 29, 41, 217, 3232 ms |
+| `readCo2Offset()`, `readCo2Gain()` with the support check | 10 | 70 ms |
+| `readCo2CalPoints()` | 14 | 95 ms |
+| Write of one byte, with 150 ms for the flash and the readback | 5 | 187 ms |
+| `writeBusAddress()` with the present address | 9 | 216 ms |
+| `writeBusAddress()` with a free address | 10 | 218 ms |
+| `writeMeasurementInterval()`, with 300 ms for the flash | 8 | 358 ms |
+| `writeCo2Offset()`, `writeCo2Gain()` | 14 | 403 ms |
+| `writePartName()` | 80 | 2993 ms |
 
 ---
 
@@ -219,8 +260,15 @@ Defined write main commands:
 The pointer defaults to `0x0000` at power-up. A `0x50` command sets it to
 `(AddressByte << 8) | DataByte`. For EE871 use `0x00` for the high byte.
 A `0x51` read increments the pointer after each byte. The generic flowchart
-also shows an increment for a direct `0x10` write. Always set the pointer
+also shows an increment for a direct `0x10` write, whatever becomes of its byte. Always set the pointer
 explicitly before a new read block (E2 v4.1 Section 2.3.2.5 and pp. 19–20).
+
+The probe acknowledges a write before validating its checksum (E2 v4.1
+Section 2.3.2, p. 10). An acknowledged pointer update can therefore be
+discarded. Reading `0xFE` and `0xFF` first requires selecting `0xFE`.
+That cannot confirm a previous address. The raw `setCustomPointer()` and
+`readControlByte(cmd::MAIN_CUSTOM_PTR, data)` calls leave the address
+unproven. See Section 11.2 for the driver's confirmation procedure.
 
 ---
 
@@ -238,14 +286,21 @@ From CO2 E2 addendum:
 - Subgroup = **0x09**
 - Available physical measurement bits byte = **0x08** (bit 3 set -> CO2 supported)
 
-The driver requires bit 3 and allows other availability bits. The niche
-HIL and soak plans expect the specific fixture value `0x08`.
+`begin()`, `probe()` and `recover()` require bit 3 and reject reserved
+bits 4..7 with `NOT_SUPPORTED` (E2 v4.1 pp. 7–8). Bits 0..2 are allowed.
+`readAvailableMeasurements()` returns the raw byte. The niche HIL and
+soak plans expect the specific fixture value `0x08`.
 
 ### 6.3 Status byte (control byte 0x71)
 Status byte bit meanings match "Available physical measurements".
 - For EE871, only **bit 3 (CO2)** is relevant:
   - bit3 = 0 -> last CO2 measurement OK
   - bit3 = 1 -> last measurement failed. Read error detail only if supported (Section 7.4.5).
+
+Bits 4..7 are reserved (E2 v4.1 p. 9 and EE871 addendum p. 1).
+`readStatus()` returns the raw byte. Checked samples reject a nonzero high
+nibble with `OUT_OF_RANGE` before interpreting bit 3. They retain the raw
+word and status, leave `ppmValid` and `co2Error` false and skip error detail.
 
 Reading status can start a new measurement and reset the interval counter
 only when the global interval is **>15 s** and the previous measurement is
@@ -273,6 +328,7 @@ Custom memory is addressed by an **8-bit address 0x00...0xFF** (some are reserve
 To read:
 1) Set pointer with 0x50  
 2) Read each byte with a complete 0x51 frame and verify its PEC (Section 11.2).
+3) The driver repeats both steps from the same address and compares every byte.
 
 To write:
 - Use 0x10 for direct writes. Follow Section 11.3 for verification and paired interval writes.
@@ -287,8 +343,8 @@ Key bytes:
 - **0x02** E2 spec version used by device
 - **0x03** Offset/gain adjustment support by physical quantity; bit3 is CO2
 - **0x04** Adjustment-point support by physical quantity; bit3 is CO2
-- **0x05** General adjustment timestamp support in bit 0
-- **0x06** Adjustment timestamp support by physical quantity, CO2 in bit 3
+- **0x05** Global adjustment date support in bit 0. Bits 1..7 are reserved.
+- **0x06** Adjustment date support by physical quantity, CO2 in bit 3. Bits 4..7 are reserved.
 - **0x07** Operating functions supported bits (see Sec. 7.4.1)
 - **0x08** Operating mode supported bits (see Sec. 7.4.2)
 - **0x09** Special features supported bits (see Sec. 7.4.3)
@@ -296,8 +352,8 @@ Key bytes:
 The driver validates `0x07..0x09` together before installing its capability
 cache during `begin()` or `recover()`. Reserved bits (`0x08`, `0xFC`, and
 `0xFE` respectively) cause `NOT_SUPPORTED`; transport failures retain their
-original status. A failed recovery clears the cache and latches OFFLINE.
-Calibration support at `0x03`/`0x04` is checked on demand, as described below.
+original status. A failed recovery clears the cache and sets OFFLINE. Then the
+typed calls that need a feature flag return `STATE_UNKNOWN`.
 
 ### 7.2 Firmware / spec identification
 - `0x00` Firmware-Version main
@@ -320,10 +376,11 @@ These exist per physical quantity; for EE871 CO2, relevant block is:
 The generic E2 specification conditions offset/gain access on bit3 of `0x03`,
 and adjustment-point access on bit3 of `0x04`. Bits4..7 of both support bytes
 are reserved. The driver's typed offset/gain reads and writes check `0x03`
-before touching `0x58..0x5B`; `readCo2CalPoints()` checks `0x04` before reading
-`0x5C..0x5F`. Missing CO2 support or reserved bits return `NOT_SUPPORTED`.
-The support read adds one volatile pointer write and one read frame per call;
-it is subject to the ordinary custom-read timeouts and has no retries.
+before touching `0x58..0x5B`. `readCo2CalPoints()` checks `0x04` before
+reading `0x5C..0x5F`.
+Missing CO2 support or set reserved bits return `NOT_SUPPORTED`.
+Each support check uses two pointer writes and two read frames.
+
 Raw `customRead()`/`customWrite()` do not enforce these typed capability gates;
 the caller must establish that the selected register exists and permits the
 requested access.
@@ -363,8 +420,11 @@ detail (E2 v4.1, pp. 12 and 14). `writeBusAddress()` checks bit 2.
 `readBusAddress()` reads the stored byte even for fixed addresses and leaves
 range validation to the caller. `readErrorCode()` requires bit 7.
 
-`writeBusAddress()` verifies the stored value using the configured session
-address. It does not retarget the session, and the retained vendor sources do
+`writeBusAddress()` reads `0xC0` first, so that no unused pointer is left: with a
+fresh one the probe was seen to acknowledge the next control byte for any
+address. Then it reads the group byte at the new address. An answer there
+returns `ADDRESS_IN_USE` and nothing is written. It verifies the stored value
+using the configured session address. It does not retarget the session, and the retained vendor sources do
 not establish when the new address becomes active. A lost response after the
 write can therefore leave persistent state dirty; establish the responding
 address before restarting communication and resynchronizing.
@@ -378,6 +438,9 @@ Specific interval factors (signed 8-bit convention described as):
 - `0xCB` Specific interval CO2: Positive = global interval multiplier; Negative = global interval divider  
 (Other quantities are at 0xC8..0xCA; usually irrelevant for EE871 CO2-only.)
 
+`readCo2IntervalFactor()` and `writeCo2IntervalFactor()` require bit 5 of
+`0x07` (E2 v4.1 Section 2.4.1.3). If clear, they return `NOT_SUPPORTED`
+without traffic. Use `customRead(0xCB, raw)` for the uninterpreted byte.
 The EE871 CO2 notes do not establish the factor's exact signed encoding or
 reset value. Generic map semantics alone are not product qualification.
 
@@ -500,9 +563,11 @@ they must survive a reboot.
 
 `resyncPersistentConfig()` reads and validates the global interval, reads
 advertised offset/gain and part-name fields, and reads every uncertain target.
-Pending calibration or part-name targets whose support is absent keep dirty
-state latched. Pending address, mode, and auto-adjustment registers receive
-their value/status checks; an uncertain adjustment must report idle, otherwise
+Missing support for pending calibration, part-name or interval-factor
+targets keeps the dirty state latched. Pending date bytes require one valid
+support check per affected group at `0x05` or `0x06`. Any failure retains
+the original error and every target. Pending address, mode and auto-adjustment
+registers receive their value and status checks. An uncertain adjustment must report idle, otherwise
 resync returns `BUSY`. Only a complete successful resync clears the record.
 This is a bounded maintenance operation whose traffic grows with pending
 targets; see the [README timing guidance](../README.md#persistent-configuration-writes).
@@ -530,14 +595,26 @@ Use one frame per identity, availability, status or measurement byte.
 
 ### 11.2 Read custom memory
 
-1. Set the pointer once with a complete Section 5.2 write frame. Use control
+1. Set the pointer with a complete Section 5.2 write frame. Use control
    base `0x50`, address byte `0x00` and data byte `A` for the starting register.
    Check the slave ACK after every byte, including PEC. This update is volatile.
 2. For **each byte**, use the entire Section 11.1 sequence with control base
    `0x51`, including the final NACK, STOP and PEC check. The pointer increments
    automatically. Stop on the first failure and never read past `0xFF`.
+3. Repeat steps 1 and 2 from the same starting address. Compare each byte
+   with the first pass. A difference returns `E2_ERROR` with message
+   `Custom read not confirmed` and detail `(address << 8) | secondValue`
+   for that register. This adds no separate transport failure.
 
 AN1611-1 Sections 7.1–7.2 show the pointer and read transactions.
+The driver adds the second pass for confirmation. A successful custom read
+needs twice the frames, including feature loading and write verification.
+There is no third pass.
+
+These registers change by themselves, so two good passes can differ: `0xC1`
+(error code), `0xD9` (running bit) and `0x58..0x5F`, `0x80..0x8E` when an auto
+adjustment ends. The result is then the same `E2_ERROR`. Read again. In a
+checked sample the error of the sensor stays the result.
 
 ### 11.3 Write and verify custom memory
 
@@ -649,8 +726,8 @@ recovers through an enabled retry therefore contributes one tracked success.
 
 STOP/idle failure or an application veto stops further attempts while retaining
 the original control-byte NACK; cleanup status remains separately observable
-through `lastCleanupError` and `cleanupBlocked`. OFFLINE remains latched for
-ordinary operations until explicit `recover()` succeeds. CO2 status errors
+through `lastCleanupError` and `cleanupBlocked`. OFFLINE is only a label: every
+call still goes to the bus, and a good transfer returns to READY. CO2 status errors
 and validated out-of-range values remain sensor-domain failures when the
 underlying transport succeeded.
 
@@ -661,8 +738,8 @@ operation, start address and length describe the complete target; 16-byte
 requested/observed arrays and relative validity/progress masks preserve partial
 pair and part-name results. Internal writes and volatile pointer updates do
 not start separate user operations. `result` preserves the original returned
-code, detail and message; observation bytes become valid only after a
-successful read frame, including PEC and STOP.
+code, detail and message. A byte becomes valid only when both passes agree
+and both of its read frames pass PEC and STOP.
 
 The direct-write transport helper owns effect classification. Before PEC
 starts, the write has no possible persistent effect. Starting PEC transmission
@@ -677,9 +754,8 @@ sampled final ACKs. `observedValidMask` and `matchedMask` distinguish successful
 reads from values matching `requestedValidMask`/`requested`. The derived
 `effect()` summary is `NONE`, `POSSIBLE`, `ACKNOWLEDGED` or `VERIFIED`; partial
 progress remains available in the masks. Interval writes retain their two-byte
-commit and final pair readback. Offset/gain and part-name writes retain their
-per-byte waits and readbacks. No additional retries or bus transactions are
-introduced to collect evidence.
+commit and final pair readback. Offset, gain and part-name writes
+use per-byte waits and confirmed readbacks.
 
 The existing pending-target bitmap and sticky first error are the sole owner
 of unresolved configuration. Latest-operation evidence survives recovery,

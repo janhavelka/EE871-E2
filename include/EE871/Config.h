@@ -96,7 +96,10 @@ struct Config {
   uint32_t bitTimeoutUs = 25000;  ///< Per-bit stretch timeout: 1..25000 us.
   uint32_t byteTimeoutUs = 35000; ///< Byte deadline: <=35000 us, > nominal time, >= bit timeout.
 
-  uint32_t writeDelayMs = 150;    ///< Flash write delay after a 0x10 custom write, max 5000 ms.
+  /// Flash write delay after a 0x10 custom write, max 5000 ms. The probe can need
+  /// 150 ms (300 ms for the interval pair). With a shorter delay the read back can
+  /// end with TIMEOUT, and a stored byte then counts as not confirmed.
+  uint32_t writeDelayMs = 150;
   uint32_t intervalWriteDelayMs = 300; ///< Flash delay for 0xC6/0xC7 pair, max 5000 ms.
 
   // === Health Tracking ===

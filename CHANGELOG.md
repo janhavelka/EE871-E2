@@ -13,8 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   remains `1.1.0` until a release; the version string does not identify these
   Unreleased additions.
 - Rebuild consumers for appended Config fields and fixed driver storage.
-  Existing positional Config bindings, error values, raw-read behavior and
-  strict startup remain compatible.
+  Existing positional Config bindings and error values remain compatible.
+  Review the timing budgets, identity checks and interval-factor guard below.
+- OFFLINE refuses no call any more. An application that relied on the fast
+  refusal checks `state()` itself, or stops its own traffic.
+- New error codes `STATE_UNKNOWN` and `ADDRESS_IN_USE` stand at the end of
+  `Err`. `SettingsSnapshot` has the new field `capabilitiesKnown`.
 - CLI maintenance now requires clean persistent state and resolved operation
   evidence. Recovery restores communication; resync proves current coherence,
   not that a requested write or calibration succeeded. Applications own
@@ -22,6 +26,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `invalidateDeviceState()` and `capabilitiesKnown()`: forget what the probe
+  supports, for example after a change of the probe or its supply. Until
+  `recover()` succeeds, typed calls that need a feature flag return
+  `STATE_UNKNOWN`. CO2 values, status and raw access go on.
+- `lastCleanupError()` keeps the error of the STOP after a failed transfer. The
+  call itself still returns the first error.
+- The header has a table of all storing calls, and the protocol guide the time
+  per call.
 - Explicit `readCo2FastSample()` / `readCo2AverageSample()` APIs and fixed-size
   `Co2ReadResult`: value first, then status and supported error detail when
   needed, with per-step validity and precise failures. Appended
@@ -51,6 +63,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **OFFLINE is only a label.** Before, every ordinary call failed at once until
+  `recover()`. Now every call goes to the bus, and the next good transfer
+  returns to READY.
+- A failed `recover()` lets typed calls that need a feature flag return
+  `STATE_UNKNOWN`. Before, they returned `NOT_SUPPORTED`.
+- `writeBusAddress()` reads `0xC0` and asks the new address first. If a device
+  answers there, it returns `ADDRESS_IN_USE` and writes nothing. The time limit
+  for address `0xC0` includes this.
+- `readGroup()` and `readSubgroup()` change their output only if the value is
+  that of an EE871. The detail of `NOT_SUPPORTED` still has another value.
+- Bytes and buffers from `readStatus()`, `customRead()`, `readSerialNumber()` and
+  `readPartName()` change only after success. Before, they held unconfirmed data
+  after a failure. A block read needs 256 bytes of stack for this.
+- A checked sample returns `CO2_SENSOR_ERROR` also when the error code changed
+  between its two reads. `errorCodeValid` is then false.
+- A custom read needs twice the frames. Two pointer and data passes must
+  agree, including feature loading, error detail and persistent verification.
+  `operationTimingBound()` includes both passes and the minimum pre-START wait.
+- `readCo2IntervalFactor()` requires specific-interval support. Use
+  `customRead(0xCB, raw)` for byte diagnostics on other devices.
 - Updated the [protocol guide](docs/EE871_E2_Protocol_and_Register_Map.md)
   with separate probe and pull-up supplies, per-frame ACK and PEC checks,
   and paired interval writes. The README uses the example wiring.
@@ -60,6 +92,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An acknowledged but rejected pointer update could select the wrong data.
+  Disagreement now returns `E2_ERROR`. Only confirmed bytes count as observed.
+- A low clock at the sample of a received bit or acknowledge returns `BUS_STUCK`.
+  Before, a stored byte could look refused and clean.
+- START detects a low clock on either side of its DATA edge. Before, a probe that
+  saw no START looked like a free address.
+- STOP detects a low clock on either side of the DATA release. Short holds
+  preserve at least 100 us of requested clock-high time between frames.
+- Identity checks reject reserved availability bits. Checked samples reject
+  reserved status bits before decoding a sensor error.
+- Resync retains uncertainty when support is missing for pending interval
+  factors or adjustment dates. Failed recovery counts one failure and
+  sets OFFLINE independently of the threshold.
 - Fixed links in the generated Doxygen reference to guide sections, project
   files and vendor documents.
 - Serial synchronization waits for a complete dirty-state response and its

@@ -65,8 +65,9 @@ lib_deps =
   https://github.com/janhavelka/EE871-E2.git#v1.1.0
 ```
 
-For the Unreleased APIs described here, replace `v1.1.0` with a tested full
-commit SHA, such as `06cc0dd2adc64ffbe5cdf281ccaa0ed5a9d2c44b`.
+Release `1.1.0` does not have the Unreleased APIs of the
+[changelog](CHANGELOG.md), which this README describes too. To use them,
+replace `v1.1.0` with the full SHA of a commit whose changelog lists them.
 
 ### Manual
 
@@ -167,9 +168,9 @@ can succeed while the sensor reports an error. Neither read checks status,
 warm-up, freshness or the product's ppm range.
 
 For explicit value/status composition, use `readCo2FastSample()` or
-`readCo2AverageSample()`. Each reads the value low byte then high byte, followed
-by status. It reads error detail only when status bit 3 is set and cached
-capabilities advertise the error-code register. A failed value read stops the
+`readCo2AverageSample()`. Each reads the low byte, high byte and status in order.
+It reads error detail only when bits 4..7 are clear, bit 3 is set and the
+probe advertises the error-code register. A failed value read stops the
 procedure before the side-effecting status read. Reading status can trigger
 the next measurement and reset the interval counter only when the global
 interval exceeds 15 s and the previous value is older than 10 s (AN1611-1
@@ -210,9 +211,18 @@ explicit validity and attempted flags and exact per-step `Status` values.
 Default OK status fields do not prove an unattempted step ran. Status or
 error-detail transfer failure returns its exact code/detail while preserving
 earlier evidence. A reported sensor error returns `CO2_SENSOR_ERROR` when
-optional detail succeeds or is unsupported; known and unknown raw codes remain
-visible. If detail fails, its transfer status is returned separately from the
-retained sensor-status evidence.
+optional detail succeeds, is unsupported or changed between its two reads.
+Known and unknown raw codes remain visible. If a transfer of the detail fails,
+its status is returned separately from the retained sensor-status evidence.
+
+`readStatus()` returns the raw byte. A checked sample rejects any set bit
+in the high nibble with `OUT_OF_RANGE` and the raw byte in `detail`.
+`valueValid` and `statusValid` stay true. `ppmValid` and `co2Error` are false.
+The driver skips error detail and records no transport failure for those bits.
+
+`begin()`, `probe()` and `recover()` require availability bit 3 and clear
+bits 4..7. Other low bits are allowed. A failed `probe()` leaves the cache
+and health unchanged.
 
 `begin()` and `recover()` reject reserved bits in feature bytes `0x07..0x09`
 before installing the cache. `readOperatingMode()` rejects active mode bits
@@ -227,12 +237,34 @@ NACK, PEC, timeout, stuck lines and wrong identity do not establish device
 absence. `DEVICE_NOT_FOUND` remains reserved for compatibility. Applications
 own the retry schedule for hot-plug startup.
 
-Offset/gain helpers first check CO2 support in `0x03`; calibration-point reads
-check `0x04`. Each call adds one volatile pointer update and one byte read.
-Missing or malformed support returns `NOT_SUPPORTED` before calibration access;
-transfer failures retain their precise status. Raw `customRead()` remains
-available for register diagnostics. These checks leave normal sampling and
-startup/recovery transaction counts unchanged.
+### Custom memory and adjustment history
+
+**A successful custom read needs twice the frames.** Each pass sets the
+pointer and reads the whole block. The driver compares the bytes on the
+second pass. This applies to `customRead()`, feature discovery, error detail
+and write verification. A single byte takes about 29 ms, 16 bytes about 217 ms.
+See the [time per call](docs/EE871_E2_Protocol_and_Register_Map.md#36-time-per-call).
+Two different passes return `E2_ERROR` with `Custom read not confirmed`. The
+detail packs the differing register in the high byte and its second value in
+the low byte. There is no retry or extra health event for disagreement.
+Values and buffers change only after success.
+
+Some registers change by themselves: the error code `0xC1`, the running bit in
+`0xD9`, and the adjustment values when an auto adjustment ends. Two good reads
+of them can differ. That is no bus fault, so read again. A checked sample
+keeps the error of the sensor as its result in this case.
+
+The probe can acknowledge a pointer update before checking its checksum.
+`setCustomPointer()` and `readControlByte(cmd::MAIN_CUSTOM_PTR, data)` remain
+single-frame operations. Neither proves which address was selected.
+One gap stays open: if both pointer updates of one call are lost and the
+probe returns equal bytes from both wrong places, the driver cannot see it.
+Where this matters, read again and compare.
+
+`readCo2IntervalFactor()` and `writeCo2IntervalFactor()` require
+`hasSpecificInterval()` (bit 5 of `0x07`). Otherwise they return
+`NOT_SUPPORTED` before traffic. For raw diagnostics use `customRead(0xCB, raw)`
+with a `uint8_t`. The typed read leaves its output unchanged on failure.
 
 ## Health Monitoring
 
@@ -253,7 +285,7 @@ reads/writes use tracked wrappers. Health counts tracked bus transfers rather
 than application sampling cycles: a failed low byte short-circuits a 16-bit
 read before its high byte is attempted. Checked sample helpers add no aggregate
 health event: clean value/status uses three successful tracked reads, and
-supported error detail adds a pointer write and read. `CO2_SENSOR_ERROR` is a
+supported error detail adds two pointer writes and two reads. `CO2_SENSOR_ERROR` is a
 sensor-domain result and does not add a transport failure. Existing retry
 rules and sticky diagnostics apply to each frame, without replaying the whole
 sample.
@@ -265,19 +297,25 @@ The example CLIs also use `BUSY` when a maintenance guard blocks a write.
 Session success and failure totals saturate at the maximum `uint32_t` value.
 `end()` resets runtime health and clears cached capabilities.
 
-OFFLINE is latched. Ordinary bus reads and writes return the last precise
-tracked failure immediately, without touching the E2 lines or changing health
-counters. Such replies retain the error code and detail but use the message
-`Driver offline; call recover()` to distinguish them from fresh bus failures.
-`lastError()` and the health snapshot retain the original message and timestamp.
-Parameter and capability guards still run first and may return their own errors.
-`probe()` and `busReset()` may still inspect/reset the bus without changing health
-or clearing the latch; `resyncPersistentConfig()` is blocked until recovery.
-Within the session, only `recover()` restores READY. It resets the bus and
-validates group, subgroup, and CO2 capability, atomically refreshes feature
-flags, then records the complete recovery as one health event.
-A failed recovery clears all cached capabilities and latches OFFLINE even if
-the driver was READY or DEGRADED. A later ordinary read cannot bypass recovery.
+OFFLINE is a label for your application. It refuses no call: every read and
+write still goes to the bus. It stays until the next good transfer, which
+returns to READY.
+`probe()` and `busReset()` do not change the health.
+
+`recover()` resets the bus, validates group, subgroup and CO2 capability and
+loads the feature flags again. All of it counts as one health event. A failed
+recovery sets OFFLINE even below the threshold, adds one to the streak and
+the total, and forgets what the probe supports.
+
+`invalidateDeviceState()` forgets the same without traffic, for example after
+the probe was changed or had no supply. While `capabilitiesKnown()` is false,
+typed calls that need a feature flag and `resyncPersistentConfig()` return
+`STATE_UNKNOWN` before traffic. CO2 values, status and raw access go on.
+`recover()` loads the flags again.
+
+A call returns its first error. If the STOP after a failed transfer fails too,
+`lastCleanupError()` keeps that second error, also after a failed `begin()`.
+The bus was not closed then, so call `recover()` or `begin()`.
 
 Cache-only diagnostics are available through `SettingsSnapshot`,
 `getSettings(SettingsSnapshot&)`, `getSettings()`, `isInitialized()`,
@@ -294,6 +332,11 @@ clock stretching is bounded by `bitTimeoutUs` and the per-byte budget. A timeout
 occurs before a bit starts or while waiting on a slave-held clock; a completed
 byte stays within `byteTimeoutUs`. E2 transfer maxima are enforced at 25,000 us
 per bit and 35,000 us per byte.
+
+Before pulling SDA low for START the driver waits at least 100 us with SCL
+released. It checks SCL immediately before and after releasing SDA for STOP.
+A low sample releases both lines and returns `BUS_STUCK` unless an earlier
+transfer error takes precedence. Flash activity can hold SCL low later.
 
 Ordinary read and volatile custom-pointer write STOPs use `bitTimeoutUs`
 (default 25,000 us). `Config::flashStretchTimeoutUs` separately bounds STOPs
@@ -356,7 +399,7 @@ EE871::OperationTimingBound bound;
 EE871::Status st = EE871::EE871::operationTimingBound(
     planned, EE871::OperationKind::CO2_CHECKED_SAMPLE, bound);
 if (st.ok()) {
-  const uint64_t requestedUs = bound.requestedDelayUs; // 813050 with defaults.
+  const uint64_t requestedUs = bound.requestedDelayUs; // 1159270 with defaults.
   // Add application-owned runtime margins before admitting the operation.
   (void)requestedUs;
 }
@@ -378,7 +421,7 @@ values:
 | --- | --- |
 | `CONTROL_READ` | Target is a supported main-command nibble. Status/MV3/MV4 include configured control-NACK retries; identity/custom reads do not. Count is one. |
 | `CUSTOM_POINTER`, `CUSTOM_WRITE` | Target is a custom address 0..255; count is one. `CUSTOM_WRITE` includes verification and handles the special interval-byte path at `0xC6`/`0xC7`. |
-| `CUSTOM_READ` | Target is a custom address 0..255. Count is 1..`256 - target` data bytes. The bound adds one pointer update separately. |
+| `CUSTOM_READ` | Target is a custom address 0..255. Count is 1..`256 - target` bytes per pass. The bound includes both pointer updates and both data passes. |
 | All other selectors | Target is zero and count is one; the selected operation has a fixed size. |
 
 Unknown selectors, zero count, non-unit counts for fixed operations and
@@ -397,7 +440,7 @@ START returns earlier, while later failures consume only a prefix plus STOP.
 
 | Primitive | Requested-delay formula | Default |
 | --- | --- | ---: |
-| START `S` | `bitTimeoutUs + 2*startHoldUs + clockLowUs` | 25,300 |
+| START `S` | `bitTimeoutUs + max(startHoldUs, 100) + startHoldUs + clockLowUs` | 25,300 |
 | Ordinary STOP `T` | `clockLowUs + 10 + bitTimeoutUs + 2*stopHoldUs` | 25,310 |
 | Flash STOP `Tf` | `clockLowUs + 10 + flashStretchTimeoutUs + 2*stopHoldUs` | 350,310 |
 | Ordinary read `R` | `S + 3*B + T` | 155,610 |
@@ -405,8 +448,8 @@ START returns earlier, while later failures consume only a prefix plus STOP.
 | Direct persistent frame `F` | `S + 4*B + Tf` | 515,610 |
 | Control-NACK frame `N` | `S + B + T` | 85,610 |
 | Eligible read `Q` | `R + readNackRetries*(N + 1000)` | 155,610 |
-| Custom block `C(n)` | `P + n*R` | `C(1) = 346,220` |
-| Verified direct byte `D` | `F + 1000*writeDelayMs + C(1)` | 1,011,830 |
+| Custom block `C(n)` | `2*(P + n*R)` | `C(1) = 692,440` |
+| Verified direct byte `D` | `F + 1000*writeDelayMs + C(1)` | 1,358,050 |
 | Reset `Z` | `9*(clockLowUs + flashStretchTimeoutUs + clockHighUs) + Tf` | 3,502,110 |
 
 The full operation compositions below use those primitives and default
@@ -416,26 +459,28 @@ well as success; they are conservative budgets, not measured execution times.
 | Operation selector / API | Composition | Default requested us |
 | --- | --- | ---: |
 | `CO2_PAIR_READ` / raw MV3 or MV4 | `2*Q` | 311,220 |
-| `CO2_CHECKED_SAMPLE` / checked fast or average | `3*Q + C(1)`, including optional error detail | 813,050 |
-| `CUSTOM_READ`, address 0, count 256 | `C(256)` | 40,026,770 |
-| `CUSTOM_WRITE`, ordinary byte | `D` | 1,011,830 |
-| `INTERVAL_WRITE` | `I = 2*F + 1000*intervalWriteDelayMs + C(2)` | 1,833,050 |
-| `CUSTOM_WRITE`, address `0xC6` or `0xC7` | `C(1) + I`, including companion read | 2,179,270 |
-| `CO2_ADJUSTMENT_READ` / offset or gain | `C(1) + C(2)`, including support read | 848,050 |
-| `CO2_CAL_POINTS_READ` | `C(1) + C(4)`, including support read | 1,159,270 |
-| `CO2_ADJUSTMENT_WRITE` / offset or gain | `C(1) + 2*D`, each byte verified | 2,369,880 |
-| `PART_NAME_WRITE` | `16*D` | 16,189,280 |
-| `AUTO_ADJUST_START` | `C(1) + D`, including status preflight | 1,358,050 |
+| `CO2_CHECKED_SAMPLE` / checked fast or average | `3*Q + C(1)`, including optional error detail | 1,159,270 |
+| `CUSTOM_READ`, address 0, count 256 | `C(256)` | 80,053,540 |
+| `CUSTOM_READ`, address 3, count 4 | `C(4)` | 1,626,100 |
+| `CUSTOM_WRITE`, ordinary byte | `D` | 1,358,050 |
+| `CUSTOM_WRITE`, address `0xC0` | `C(1) + R + D`, including the look at the old and the new address | 2,206,100 |
+| `INTERVAL_WRITE` | `I = 2*F + 1000*intervalWriteDelayMs + C(2)` | 2,334,880 |
+| `CUSTOM_WRITE`, address `0xC6` or `0xC7` | `C(1) + I`, including companion read | 3,027,320 |
+| `CO2_ADJUSTMENT_READ` / offset or gain | `C(1) + C(2)`, including support read | 1,696,100 |
+| `CO2_CAL_POINTS_READ` | `C(1) + C(4)`, including support read | 2,318,540 |
+| `CO2_ADJUSTMENT_WRITE` / offset or gain | `C(1) + 2*D`, each byte verified | 3,408,540 |
+| `PART_NAME_WRITE` | `16*D` | 21,728,800 |
+| `AUTO_ADJUST_START` | `C(1) + D`, including status preflight | 2,050,490 |
 | `PROBE` | `4*R`, strict identity and CO2 capability | 622,440 |
-| `BEGIN`, `RECOVER` | `Z + 4*R + C(3)` | 4,781,990 |
+| `BEGIN`, `RECOVER` | `Z + 4*R + C(3)` | 5,439,430 |
 | `BUS_RESET` | `Z` | 3,502,110 |
-| `PERSISTENT_RESYNC` | `C(2) + C(4) + C(16) + 262*C(1)` | 94,704,890 |
+| `PERSISTENT_RESYNC` | `C(2) + C(4) + C(16) + 264*C(1)` | 190,794,660 |
 
 Address, mode, factor and filter writes use `CUSTOM_WRITE` with their register
 address. Their capability checks do not add bus traffic. `BEGIN` reserves a
 reset for an initially non-idle bus; `RECOVER` always attempts it. `PROBE`
 does not reset or reload feature flags. Resync reserves all 256 pending target
-reads, four individual adjustment-point support reads, the possible auto-adjust
+reads, four point support checks, two date support checks, the possible auto-adjust
 idle preflight, and baseline interval/support/calibration/part-name reads. The
 bound neither exposes the pending bitmap nor assumes it contains one target.
 Cached status/configuration/evidence getters, `tick()` and `end()` request zero delays
@@ -446,10 +491,10 @@ Post-write callback slicing preserves the exact configured quiet-wait sum.
 Changing slice size or callback presence therefore does not change these
 results. With maximum accepted settings (low/high 1890/100 us, START/STOP holds
 65535 us, bit/byte 25000/35000 us, flash 5000000 us, both quiet waits 5000 ms),
-the resync bound is 240,365,570 us; checked wide arithmetic rejects overflow
+the resync bound is 484,238,580 us. Checked wide arithmetic rejects overflow
 before publishing a result. At minimum accepted settings (low/high 100/100 us,
 START/STOP holds 4 us, bit/byte 1/1891 us, flash 300000 us, zero quiet waits),
-ordinary read, pointer and resync bounds are 5,901, 7,792 and 3,740,764 us.
+ordinary read, pointer and resync bounds are 5,997, 7,888 and 7,642,476 us.
 
 ## Optional Control-NACK Retries
 
@@ -488,16 +533,17 @@ With default timing, a NACK frame requests at most 85,610 us
 (`START 25,300 + control byte 35,000 + STOP 25,310`). With three retries, a
 final full read has the bound `3 * (85,610 + 1,000) + 155,610 = 415,440 us`;
 four NACKs exhaust in at most 345,440 us. Fast/averaged value plus status can
-therefore request 1,246,320 us, or 1,592,540 us including the non-retried
-error-code pointer/read path. Custom/identity/reset bounds are unchanged.
+therefore request 1,246,320 us, or 1,938,760 us including both error-code
+passes. Retry settings leave custom, identity and reset bounds unchanged.
 These conservative requested-delay sums exclude callback, guard, and scheduler
 overhead; applications must admit an adequate whole-operation time budget.
 
 ## Persistent Configuration Writes
 
 A write can take effect even if the final ACK, STOP or readback fails.
-Offset, gain and part-name writes commit and verify each byte separately,
-so a failure can leave a partial update. The global interval is different.
+Offset, gain, point, date and part-name writes wait and verify each byte
+separately. A failure can leave a partial update. An uncertain result marks
+the whole target span dirty, including any unwritten suffix.
 The device commits `0xC6` and `0xC7` together after both bytes arrive.
 
 Uncertain writes mark configuration dirty, including single-byte and raw
@@ -512,12 +558,13 @@ Preserve intent and baselines externally across a reboot.
 
 `resyncPersistentConfig()` checks the global interval, advertised offset/gain
 and part-name fields, and all pending registers, including stored
-address/mode/status validation. Missing support for
-a pending calibration or part-name register prevents resync. Raw targets get
-readability checks; resync does not validate every raw register's meaning.
-Only a successful `resyncPersistentConfig()` clears dirty state. Budget up to 256
-pending-target pointer/read pairs, plus baseline, capability and status checks;
-this is a maintenance API.
+address/mode/status validation. Pending calibration and part-name registers
+require support. Pending `0xCB` requires cached specific-interval support.
+For pending `0x80..0x82` or `0x8C..0x8E`, resync checks `0x05` or `0x06`
+once per affected date group. It checks readability even for invalid dates.
+Missing or malformed support returns `NOT_SUPPORTED`. All targets and the
+original error survive any failure. Only complete success clears dirty state.
+Budget up to 256 confirmed target reads plus baseline, support and status checks.
 
 `getLastPersistentOperation()` returns a cache-only `PersistentOperationResult`
 for the latest outer mutation call, including calls rejected before a write.
@@ -533,7 +580,7 @@ the byte at `startAddress + bit_index`:
 | `attemptedMask` | A direct write procedure attempted that byte. Reads and volatile pointer updates do not count. |
 | `possibleEffectMask` | PEC transmission started and no definite final PEC NACK proved rejection; includes acknowledged bytes. |
 | `acknowledgedMask` | The final PEC ACK was sampled, even if the following clock-low phase or STOP failed. |
-| `observedValidMask` | A post-write read frame completed successfully, including PEC and STOP. |
+| `observedValidMask` | Both readback passes returned the same byte with valid PEC and STOP. |
 | `matchedMask` | A valid observed byte matched the requested byte. |
 
 `result` preserves the operation's exact returned `Status`, including detail
@@ -566,10 +613,18 @@ that a failed calibration request ran or succeeded. Applications must compare
 against their own expected baseline before trusting the outcome. Unrelated
 reads and later successful writes do not clear earlier uncertainty.
 
-For address writes, matching `0xC0` readback verifies only the stored byte. The
-driver does not establish when the active address changes or switch its active
-session automatically; the application must choose and validate a candidate
-session explicitly. For auto-adjust, matching `0xD9` running status is evidence
+`writeBusAddress()` first reads `0xC0` and then asks the new address. If anybody
+answers there, it returns `ADDRESS_IN_USE` and writes nothing. No document says
+when the probe takes the new address, so the session keeps the old one. Look
+for the probe at both addresses afterwards, and call `end()` and `begin()` if it
+answers at the new one. Matching `0xC0` readback verifies only the stored byte.
+
+After a change of interval, factor, filter, mode, offset or gain wait one
+measuring interval before you use a CO2 value. Until then the probe shows the
+value that it measured before. The average covers 11 measurements, so it can
+contain older ones for 11 intervals.
+
+For auto-adjust, matching `0xD9` running status is evidence
 about the request/status only. Later idle status does not prove that an
 uncertain one-shot request ran or succeeded, and no helper replays it.
 
@@ -624,8 +679,9 @@ on the same `EE871` instance recursively.
 ## Main API
 
 - Lifecycle: `begin`, `tick`, `end`
-- Diagnostics: `probe`, `recover`, `resyncPersistentConfig`, `busReset`,
-  `checkBusIdle`, `persistentConfigDirty`, `persistentConfigDirtyError`,
+- Diagnostics: `probe`, `recover`, `invalidateDeviceState`, `capabilitiesKnown`,
+  `lastCleanupError`, `resyncPersistentConfig`, `busReset`, `checkBusIdle`,
+  `persistentConfigDirty`, `persistentConfigDirtyError`,
   `getLastPersistentOperation`, pure `operationTimingBound`
 - Identification: `readGroup`, `readSubgroup`, `readAvailableMeasurements`,
   `readFirmwareVersion`, `readE2SpecVersion`
