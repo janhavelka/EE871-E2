@@ -49,6 +49,7 @@ def when(command, number, code):
     int n = 0;
     int read() override {{
       const int c = ModelPort::read();
+      if (c == NONE) return c;  // also in the middle of a line
       if (c != '\\n') return typed += static_cast<char>(c), c;
       auto& chip = wires_.chip;
       if (typed.find(" {command} *") != typed.npos && ++n == {number}) {{ {code} }}
@@ -117,7 +118,7 @@ RUNS = [
       (("the serial number", "0xA3"), ("a support byte", "0x07"), ("a reserved byte", "0x20"), ("the last byte", "0xFF"))),
     Run("the error code changes", **when("gain 32000 confirm", 1, "chip.setMemory(0xC1, 9);"), arguments=()),
     # ---------------------------------------------------------------- the ESP32 or its line does something wrong
-    Run("the ESP32 starts again", PROGRAM, "  port.run([&] {\n    console.poll();", """  while (wires.frames < 20000) console.poll();
+    Run("the ESP32 starts again", PROGRAM, "  port.run([&] {\n    console.poll();", """  while (probe.memory(cmd::CUSTOM_CO2_GAIN_H) == 0x80) console.poll();
   Ee871Console second(console.board);
   second.start();
   port.run([&] {

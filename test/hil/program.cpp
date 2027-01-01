@@ -24,24 +24,32 @@ void fill(EE871Test::FakeE2Transport& probe, uint8_t address) {
   probe.setMv4(805);
 }
 
-/// The time of the model. Waits of the driver take no real time, waits for the next command do.
+/// The time of the model. Waits of the driver take no real time, waits for the next command do. The runner cancels a job after some real time, so
+/// a command that takes more than a minute goes on in real time, else a fast PC would end it before.
 class ModelPort : public testkit::ProgramPort {
  public:
   explicit ModelPort(ModelWires& wires) : wires_(wires) {}
   uint32_t now() override { return static_cast<uint32_t>(wires_.us / 1000); }
+  int read() override {
+    const int c = ProgramPort::read();
+    if (c == '\n') lineUs_ = wires_.us;
+    return c;
+  }
   void sleep() override {
     wires_.us += 1000;
     quiet_ = wires_.frames == seen_ ? quiet_ + 1 : 0;
     seen_ = wires_.frames;
-    if (quiet_ <= 400 && ++pauses_ % 64) return;  // longer than a flash write. The second one: a long job can be cancelled
+    const bool isLong = wires_.us - lineUs_ > 60000000;
+    if (quiet_ <= 400 && ++pauses_ % 64 && !isLong) return;  // longer than a flash write. The second one: a long job can be cancelled
     std::fflush(stdout);
-    waitForLine();
+    for (int ms = isLong ? 50 : 1; ms > 0; --ms) waitForLine();  // a job pauses each 50 ms
   }
 
  protected:
   ModelWires& wires_;
 
  private:
+  uint64_t lineUs_ = 0;  // when the last line came
   uint32_t seen_ = 0, quiet_ = 0, pauses_ = 0;
 };
 
