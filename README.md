@@ -17,7 +17,7 @@ examples, and HIL validation evidence.
 - **Persistent-operation evidence** - requested/observed bytes and partial-write progress
 - **Cooperative maintenance waits** - optional callbacks for post-write quiet waits
 - **Requested-delay bounds** - pure calculation from Config, without bus traffic
-- **HIL evidence tooling** - serial runner emits transcript, JSON, and Markdown reports
+- **Console and hardware test** - one console for Arduino and ESP-IDF, and a test plan that runs it on a board
 
 ## Release and validation status
 
@@ -27,8 +27,8 @@ Use the [tagged README](https://github.com/janhavelka/EE871-E2/blob/v1.1.0/READM
 for that release. This guide describes the current source.
 
 **Unreleased changes** include checked samples, cooperative post-write waits,
-persistent-operation evidence, requested-delay bounds and stricter CLI and
-serial-runner checks. Package metadata still reads `1.1.0`. Pin a commit and
+persistent-operation evidence, requested-delay bounds, a new console and a new
+test plan for boards. Package metadata still reads `1.1.0`. Pin a commit and
 rebuild consumers for the appended `Config` fields and driver storage.
 See the [migration notes](CHANGELOG.md#unreleased).
 
@@ -355,7 +355,6 @@ rules and sticky diagnostics apply to each frame, without replaying the whole
 sample.
 
 The driver returns `BUSY` for an adjustment still running at start or resync.
-The example CLIs also use `BUSY` when a maintenance guard blocks a write.
 `IN_PROGRESS` remains reserved and neutral for health.
 `Config::offlineThreshold = 0` is normalized to one failed operation.
 Session success and failure totals saturate at the maximum `uint32_t` value.
@@ -474,9 +473,7 @@ callback execution, optional delay/yield/retry-guard overhead, scheduler
 preemption and latency are outside this bound. A caller needing a wall-clock
 deadline must supply and own bounds for those costs too. This query does not
 predict sensor readiness, sample freshness, calibration completion or device
-presence. Both diagnostic CLIs provide `bounds` to display calculations from
-their configured settings without performing any selected operation. The
-existing `timing` command performs live bus tests and remains separate.
+presence. The console command `bounds` shows the values for its settings.
 
 `target` defaults to zero and `count` to one. Only these uses accept other
 values:
@@ -695,41 +692,17 @@ For auto-adjust, matching `0xD9` running status is evidence
 about the request/status only. Later idle status does not prove that an
 uncertain one-shot request ran or succeeded, and no helper replays it.
 
-The bring-up CLIs expose this through safe diagnostic commands:
-
-```text
-dirty
-operation
-resync
-```
-
-`dirty` prints `persistentConfigDirty`, the original dirty error status
-code/detail/message, and whether resync is needed. `resync` prints dirty state
-before and after calling `resyncPersistentConfig()`; it does not perform
-arbitrary writes and does not clear dirty state unless the core API reports
-successful current-state coherence. `operation` prints the latest operation,
-requested/observed byte evidence and its original result without bus traffic,
-health updates or state changes.
-
-A valid manual CLI setter can write immediately when submitted. Both CLIs
-admit maintenance writes only while persistent state is clean and
-the retained operation has no possibly affected byte lacking matching
-readback. Any possible address-write effect also blocks further mutations
-until an application-owned candidate-session decision. `recover` and `resync`
-do not erase this evidence or silently reopen admission; there is no diagnostic
-reset/admit command. The HIL runner requires a fresh `operation` response with
-open admission immediately before each opted-in destructive send, alongside
-its clean diagnostics and current target baseline. Its runtime confirmation
-and separate campaign failure latch remain required; clean later diagnostics
-never cancel that latch. Normal safe commands such as `probe`, `status`,
-`read`, `selftest`, `stress`, and `stress_mix` should not create persistent
-dirty state.
+The console of the examples shows the same: `status` says if a write is
+unclear, `operation` what the last write has reached, and `resync` reads all
+settings again. Every command that stores needs the last word `confirm`. Its
+end line says `effect=changed, verified=yes` only if the driver has read the
+bytes back.
 
 Treat persistent writes such as measurement interval, part name, CO2 offset,
-and CO2 gain as maintenance operations. The CLI `reg write <addr> <value>`
-command can write arbitrary custom memory, including persistent/configuration
-addresses, and is bench-only. These operations can have longer latency than
-normal reads and may have sensor flash/endurance implications.
+and CO2 gain as maintenance operations. The console command `reg write` can
+store any byte of the custom memory without a check of its meaning. These
+operations can take longer than normal reads and can wear the flash of the
+sensor.
 
 ## Threading, ISR, And Callback Contract
 
@@ -762,21 +735,134 @@ on the same `EE871` instance recursively.
 
 ## Examples
 
-The [Arduino](https://github.com/janhavelka/EE871-E2/blob/main/examples/01_basic_bringup_cli/main.cpp) and
-[native ESP-IDF](examples/idf/basic_bringup/README.md) examples are
-interactive bring-up tools. They share the command set. Each example owns
-its GPIO setup. Production applications must serialize shared driver and
-bus access.
+| Example | What it is |
+| --- | --- |
+| [examples/01_basic_bringup_cli](https://github.com/janhavelka/EE871-E2/blob/main/examples/01_basic_bringup_cli/main.cpp) | The console on Arduino |
+| [examples/idf/basic_bringup](examples/idf/basic_bringup/README.md) | The same console on ESP-IDF |
 
-The `sniff` command in both diagnostic CLIs decodes synchronously inside the
-transport callbacks. Its console output perturbs E2 timing, so do not use
-sniffer-enabled transactions as timing or protocol-stability evidence.
+It is a diagnostic tool for one owner of the bus, no production bus manager.
+Pins and address are in
+[BoardConfig.h](https://github.com/janhavelka/EE871-E2/blob/main/examples/common/BoardConfig.h):
+DATA 6, CLOCK 7, address 0. The build define `EE871_E2_ADDRESS` takes another
+address.
 
-Both CLIs expose explicit `co2fastsample` and `co2avgsample` diagnostics with
-per-step evidence. These commands read status and can trigger the next
-measurement under the conditions above. Existing `read`, `co2fast` and
-`co2avg` commands remain raw; automated HIL/soak plans do not add checked reads.
-See the [manual checked-command guide](docs/EE871_E2_HIL_RUNNER.md#manual-checked-co2-diagnostics).
+### Console commands
+
+The console reaches every call of the driver. The word in brackets is the class
+of a command. `cached` sends nothing, `read` only reads, `setting` changes only
+the driver. `stored` and `address` write to the flash of the probe and need the
+last word `confirm`, like `bus`. A program can send the same commands as
+requests with a checksum. `cancel` stops a job, and only `cached` commands run
+beside it.
+
+<!-- commands -->
+```text
+[console]
+  help [group|command]             - [cached] List commands or explain one
+  version                          - [cached] Library, commit, framework, board
+  status                           - [cached] Last known state of driver and job
+  result                           - [cached] End of the last command that was not cached
+  cancel                           - [cached] Stop the running job
+  color <on|off>                   - [cached] Colour of the text for people
+[driver]
+  init                             - [setting] Start the driver. It reads the identity and writes nothing
+  end                              - [setting] Stop the driver
+  recover                          - [setting] Free the bus and read the identity again
+  invalidate                       - [setting] Forget what the driver knows about the probe
+  resync                           - [setting] Read all settings again after an unclear write
+  addr                             - [cached] Selected and used address
+  addr <0..7>                      - [cached] Address for the next init
+  clock <100..995>                 - [cached] Length of a clock phase in us for the next init
+  retries <0..3>                   - [cached] More tries after a refused CO2 or status read, for the next init
+  health                           - [cached] Counters and last errors
+  settings                         - [cached] Times and limits of the driver
+  caps                             - [cached] Features that init or recover has read
+  operation                        - [cached] What the last flash write has reached
+  bounds                           - [cached] Longest time of each kind of call
+[co2]
+  read                             - [read] Averaged value, then the status
+  read fast                        - [read] Fast value, then the status
+  unchecked                        - [read] Both values without the status
+  flags                            - [read] Status byte. This can start a measurement
+  error                            - [read] Register with the last error code
+[chip]
+  probe                            - [read] Is an EE871 there, and what can it do?
+  probe <0..7>                     - [read] Is an EE871 at this address? The driver keeps its own one
+  scan                             - [read] Look for an EE871 at the 8 addresses
+  info                             - [read] Identity, versions, serial number, part name
+  features                         - [read] Support bytes 03h to 09h, read now
+[flash]
+  config                           - [read] All settings of the probe
+  interval                         - [read] Measuring interval
+  interval <15.0..3600.0> confirm  - [stored] Set the measuring interval in s
+  factor                           - [read] Interval factor of CO2
+  factor <-128..127> confirm       - [stored] Set the factor: above 0 multiplies, below 0 divides
+  filter                           - [read] Filter of CO2
+  filter <0..255> confirm          - [stored] Set the filter of CO2
+  mode                             - [read] Operating mode
+  mode <0..3> confirm              - [stored] Set the mode: 1 low power, 2 E2 first, 3 both
+  partname                         - [read] Part name as text and as bytes
+  partname <name:text 16> confirm  - [stored] Write the part name, zeros behind it
+  partname hex <data:hex 16..16> confirm - [stored] Write the 16 bytes of the part name
+  setaddr                          - [read] Address in the flash
+  setaddr <0..7> confirm           - [address] Give the probe a new address
+[adjust]
+  offset                           - [read] Offset of CO2
+  offset <-32768..32767> confirm   - [stored] Set the offset of CO2 in ppm
+  gain                             - [read] Gain of CO2, 32768 is 1
+  gain <0..65535> confirm          - [stored] Set the gain of CO2, 32768 is 1
+  calpoints                        - [read] Points of the last adjustment
+  calpoints <lower:0..65535> <upper:0..65535> confirm - [stored] Note the points in ppm
+  date co2                         - [read] Date of the last CO2 adjustment, years since 2000
+  date co2 <year:0..99> <month:1..12> <day:1..31> confirm - [stored] Note the date of the CO2 adjustment
+  date global                      - [read] Date of the last adjustment, years since 2000
+  date global <year:0..99> <month:1..12> <day:1..31> confirm - [stored] Note the date of the adjustment
+  autoadjust                       - [read] Does the auto adjustment run?
+  autoadjust start confirm         - [stored] Start the auto adjustment. Nothing can stop it
+[bytes]
+  reg <0..255>                     - [read] One byte of the custom memory
+  reg dump <start:0..255> <count:1..256> - [read] Bytes of the custom memory
+  reg write <addr:0..255> <value:0..255> confirm - [stored] Write one byte of the custom memory
+  pointer <0..255>                 - [read] Move the pointer of the custom memory
+  control <0..15>                  - [read] Read by main command, 7 is the status
+  word <low:0..15> <high:0..15>    - [read] Read two bytes by main command
+  tx <control:text 4>              - [read] Send a control byte, also to another address
+[wires]
+  levels                           - [cached] Levels of clock and data
+  pins                             - [read] Pull each wire low for a moment
+  listen <10..10000>               - [read] Count edges for some ms, send nothing
+  speeds                           - [read] Look for the probe with 6 clock speeds
+  trace                            - [cached] The last 32 frames on the bus
+  busreset confirm                 - [bus] Nine clocks and a STOP
+[tests]
+  selftest                         - [read] Every read of the driver once
+  stress <1..100000>               - [read] Repeat read, 100 values in a row
+  stress mix <1..20000>            - [read] Repeat the reads of selftest, shows only errors
+```
+
+Some things to know:
+
+- `read` shows the averaged value and then the status byte. `unchecked` shows
+  both values without it, so they can be wrong without a word.
+- `tx 0x71` sends one control byte by hand and shows the answer. It can only
+  read. `trace` shows the last 32 frames from memory, so looking at them does not
+  disturb the bus: the bytes, `a` for acknowledged or `n` for not, and the
+  checksum.
+- A value that this probe does not have is `none`, in `selftest` too.
+- `setaddr` first looks at the new address and stores nothing if somebody answers
+  there. The probe can take the new address at once or when it is switched on
+  again. The console asks both addresses and says what to type next. If an
+  answer was lost, switch the probe off and on and type `scan`.
+
+A new probe, from its identity to another interval:
+
+```text
+> probe
+> info
+> config
+> interval 30.0 confirm
+> read
+```
 
 ## Building And Validation
 
@@ -803,27 +889,6 @@ pio run -e ex_bringup_s3
 pio run -e ex_bringup_s2
 pio run -e compat_tunnelmonitor_s3
 ```
-
-### Serial validation
-
-Preview the default non-persistent plan with
-`python tools/ee871_hil_runner.py --dry-run`. A dry run records INCOMPLETE.
-For a live run, install `pyserial`, flash the intended example, leave the CLI
-input empty and close other serial monitors. **The initial newline submits
-any buffered command, including a write.** Replace `COM7` with the attached port.
-
-```bash
-python tools/ee871_hil_runner.py --port COM7
-```
-
-The runner records a transcript plus JSON and Markdown summaries. See the
-[HIL guide](docs/EE871_E2_HIL_RUNNER.md) for dependencies, expected fixture
-capabilities, operator fault tests and persistent maintenance. Persistent
-plans can change sensor settings and require explicit opt-in and confirmation.
-
-The examples leave driver retries disabled. The separate soak tool may retry
-one fully framed scheduled MV3/MV4 control-byte NACK after 1,500 ms by
-default. It records both attempts. A missing prompt fails the run.
 
 ## Documentation
 

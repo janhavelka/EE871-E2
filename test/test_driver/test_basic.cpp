@@ -11,7 +11,7 @@
 #include "EE871/Config.h"
 #include "EE871/EE871.h"
 #include "EE871/Status.h"
-#include "support/FakeE2Transport.h"
+#include "../support/FakeE2Transport.h"
 
 using namespace EE871;
 using EE871Test::FakeE2Transport;

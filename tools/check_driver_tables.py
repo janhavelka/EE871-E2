@@ -6,6 +6,7 @@
 3. Every chip function of the documents has its README row, and each row names
    existing calls or says why there is none.
 4. Every declared public call has a definition.
+5. The console of the examples uses every public call, or one that does the same.
 
 The check then breaks its own input in memory. Each fault must be found.
 """
@@ -18,6 +19,8 @@ import re
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 HEADER = "include/EE871/EE871.h"
 SOURCE = "src/EE871.cpp"
+TEST = "test/test_driver/test_basic.cpp"
+CONSOLE = "examples/common/Ee871Console.cpp"
 CONSTANT_RE = re.compile(r"^static constexpr uint(?:8|16|32)_t (\w+)\s*=", re.MULTILINE)
 ROW_RE = re.compile(r'^\s*CONSTANT\((\w+), (?:0x[0-9A-F]+|\d+)U, "[^"]+"\)', re.MULTILINE)
 BODY_RE = re.compile(
@@ -70,6 +73,14 @@ CHIP_FUNCTIONS = {
     "Address 0xFE, 0xFF Value of the custom pointer": "",
 }
 
+# Second names of a call, and the call that the console uses.
+SAME_CALLS = {
+    "driverState": "state",
+    "healthState": "state",
+    "isOnline": "state",
+    "offlineThreshold": "getConfig",
+}
+
 texts: dict[str, str] = {}
 
 
@@ -98,7 +109,7 @@ def compare(what: str, expected: set[str], found: set[str]) -> None:
 
 def check_constants() -> int:
     constants = CONSTANT_RE.findall(without_comments(read("include/EE871/CommandTable.h")))
-    rows = ROW_RE.findall(without_comments(read("test/test_basic.cpp")))
+    rows = ROW_RE.findall(without_comments(read(TEST)))
     if not constants or len(rows) != len(set(rows)):
         fail("no constants found or a constant has two rows")
     compare("constants in the test table", set(constants), set(rows))
@@ -169,14 +180,24 @@ def check_definitions(header_code: str) -> int:
     return sum(declared.values())
 
 
+def check_console(public: set[str]) -> int:
+    code = without_comments(read(CONSOLE))
+    used = set(re.findall(r"\b(?:chip\(\)|known\(\)|d|app->driver)\.(\w+)\(", code))
+    used |= set(re.findall(r"\be2::EE871::(\w+)", code))
+    compare("public calls in the console", public, used | {
+        name for name, same in SAME_CALLS.items() if same in used})
+    return len(public)
+
+
 def check_all() -> str:
     public, header_code = public_calls()
     constants = check_constants()
     storing = check_storing_calls(public)
     functions = check_chip_functions(public)
     definitions = check_definitions(header_code)
+    calls = check_console(public)
     return (f"{constants} constants, {storing} storing calls, {functions} chip functions, "
-            f"{definitions} definitions")
+            f"{definitions} definitions, {calls} calls in the console")
 
 
 def must_find(path: str, old: str, new: str, message: str) -> None:
@@ -204,8 +225,8 @@ def main() -> int:
     filter_row = r"^\| Address `0xD3` .*\n"
     try:
         summary = check_all()
-        must_find("test/test_basic.cpp", r"^ *CONSTANT\(MAIN_STATUS.*\n", "", "missing ['MAIN_STATUS']")
-        must_find("test/test_basic.cpp", r"^ *CONSTANT\(MAIN_STATUS.*\n", commented('CONSTANT(MAIN_STATUS, 0x7U, "x"),'),
+        must_find(TEST, r"^ *CONSTANT\(MAIN_STATUS.*\n", "", "missing ['MAIN_STATUS']")
+        must_find(TEST, r"^ *CONSTANT\(MAIN_STATUS.*\n", commented('CONSTANT(MAIN_STATUS, 0x7U, "x"),'),
                   "missing ['MAIN_STATUS']")
         must_find("include/EE871/CommandTable.h", r"^static constexpr uint8_t MAIN_STATUS =",
                   "static constexpr uint8_t MAIN_OTHER = 0;\nstatic constexpr uint8_t MAIN_STATUS =",
@@ -223,6 +244,7 @@ def main() -> int:
                   "definition: ['readCo2Filter']")
         must_find(SOURCE, r"^Status EE871::readCo2Filter\((?:.*\n)*?}\n",
                   commented("Status EE871::readCo2Filter(uint8_t& filter) {\n}"), "definition: ['readCo2Filter']")
+        must_find(CONSOLE, r"chip\(\)\.setCustomPointer\(", "answerOf(", "missing ['setCustomPointer']")
     except CheckFailed as error:
         print(f"Driver table check FAILED: {error}")
         return 1

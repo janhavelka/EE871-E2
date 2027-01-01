@@ -1,7 +1,10 @@
+set(common "../../../common")
 idf_component_register(
-  SRCS "main.cpp"
-  INCLUDE_DIRS "." "../../common"
-  REQUIRES "EE871-E2" esp_driver_gpio esp_rom esp_timer freertos
+  SRCS "main.cpp" "${common}/E2Bus.cpp" "${common}/Ee871Console.cpp" "${common}/testkit/testkit_console.cpp"
+  INCLUDE_DIRS "." "${common}"
 )
+target_compile_features(${COMPONENT_LIB} PRIVATE cxx_std_17)
+target_compile_options(${COMPONENT_LIB} PRIVATE -Wall -Wextra)
 
-target_compile_features(${COMPONENT_LIB} PUBLIC cxx_std_17)
+include("${common}/testkit/testkit_git.cmake")
+testkit_git(${COMPONENT_LIB} EE871)

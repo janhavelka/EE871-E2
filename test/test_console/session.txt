@@ -1,0 +1,645 @@
+[I] library=EE871-E2 lib_version=1.1.0
+[I] commit=0123456789abcdef0123456789abcdef01234567 clean=yes
+[I] framework=pc fw_version=1 target=host board=a1b2c3 start_writes=none
+[I] init: OK (0), detail=0, effect=none
+> help
+=== EE871-E2 CLI Help ===
+[console]
+  help [group|command]             - [cached] List commands or explain one
+  version                          - [cached] Library, commit, framework, board
+  status                           - [cached] Last known state of driver and job
+  result                           - [cached] End of the last command that was not cached
+  cancel                           - [cached] Stop the running job
+  color <on|off>                   - [cached] Colour of the text for people
+[driver]
+  init                             - [setting] Start the driver. It reads the identity and writes nothing
+  end                              - [setting] Stop the driver
+  recover                          - [setting] Free the bus and read the identity again
+  invalidate                       - [setting] Forget what the driver knows about the probe
+  resync                           - [setting] Read all settings again after an unclear write
+  addr                             - [cached] Selected and used address
+  addr <0..7>                      - [cached] Address for the next init
+  clock <100..995>                 - [cached] Length of a clock phase in us for the next init
+  retries <0..3>                   - [cached] More tries after a refused CO2 or status read, for the next init
+  health                           - [cached] Counters and last errors
+  settings                         - [cached] Times and limits of the driver
+  caps                             - [cached] Features that init or recover has read
+  operation                        - [cached] What the last flash write has reached
+  bounds                           - [cached] Longest time of each kind of call
+[co2]
+  read                             - [read] Averaged value, then the status
+  read fast                        - [read] Fast value, then the status
+  unchecked                        - [read] Both values without the status
+  flags                            - [read] Status byte. This can start a measurement
+  error                            - [read] Register with the last error code
+[chip]
+  probe                            - [read] Is an EE871 there, and what can it do?
+  probe <0..7>                     - [read] Is an EE871 at this address? The driver keeps its own one
+  scan                             - [read] Look for an EE871 at the 8 addresses
+  info                             - [read] Identity, versions, serial number, part name
+  features                         - [read] Support bytes 03h to 09h, read now
+[flash]
+  config                           - [read] All settings of the probe
+  interval                         - [read] Measuring interval
+  interval <15.0..3600.0> confirm  - [stored] Set the measuring interval in s
+  factor                           - [read] Interval factor of CO2
+  factor <-128..127> confirm       - [stored] Set the factor: above 0 multiplies, below 0 divides
+  filter                           - [read] Filter of CO2
+  filter <0..255> confirm          - [stored] Set the filter of CO2
+  mode                             - [read] Operating mode
+  mode <0..3> confirm              - [stored] Set the mode: 1 low power, 2 E2 first, 3 both
+  partname                         - [read] Part name as text and as bytes
+  partname <name:text 16> confirm  - [stored] Write the part name, zeros behind it
+  partname hex <data:hex 16..16> confirm - [stored] Write the 16 bytes of the part name
+  setaddr                          - [read] Address in the flash
+  setaddr <0..7> confirm           - [address] Give the probe a new address
+[adjust]
+  offset                           - [read] Offset of CO2
+  offset <-32768..32767> confirm   - [stored] Set the offset of CO2 in ppm
+  gain                             - [read] Gain of CO2, 32768 is 1
+  gain <0..65535> confirm          - [stored] Set the gain of CO2, 32768 is 1
+  calpoints                        - [read] Points of the last adjustment
+  calpoints <lower:0..65535> <upper:0..65535> confirm - [stored] Note the points in ppm
+  date co2                         - [read] Date of the last CO2 adjustment, years since 2000
+  date co2 <year:0..99> <month:1..12> <day:1..31> confirm - [stored] Note the date of the CO2 adjustment
+  date global                      - [read] Date of the last adjustment, years since 2000
+  date global <year:0..99> <month:1..12> <day:1..31> confirm - [stored] Note the date of the adjustment
+  autoadjust                       - [read] Does the auto adjustment run?
+  autoadjust start confirm         - [stored] Start the auto adjustment. Nothing can stop it
+[bytes]
+  reg <0..255>                     - [read] One byte of the custom memory
+  reg dump <start:0..255> <count:1..256> - [read] Bytes of the custom memory
+  reg write <addr:0..255> <value:0..255> confirm - [stored] Write one byte of the custom memory
+  pointer <0..255>                 - [read] Move the pointer of the custom memory
+  control <0..15>                  - [read] Read by main command, 7 is the status
+  word <low:0..15> <high:0..15>    - [read] Read two bytes by main command
+  tx <control:text 4>              - [read] Send a control byte, also to another address
+[wires]
+  levels                           - [cached] Levels of clock and data
+  pins                             - [read] Pull each wire low for a moment
+  listen <10..10000>               - [read] Count edges for some ms, send nothing
+  speeds                           - [read] Look for the probe with 6 clock speeds
+  trace                            - [cached] The last 32 frames on the bus
+  busreset confirm                 - [bus] Nine clocks and a STOP
+[tests]
+  selftest                         - [read] Every read of the driver once
+  stress <1..100000>               - [read] Repeat read, 100 values in a row
+  stress mix <1..20000>            - [read] Repeat the reads of selftest, shows only errors
+[I] help: OK (0), detail=0, effect=none
+> help setaddr
+Usage: setaddr
+  Effect: read
+  Group: flash
+  Aliases: none
+  Text: Address in the flash
+  Example: setaddr
+Usage: setaddr <0..7> confirm
+  Effect: address
+  Group: flash
+  Aliases: none
+  Text: Give the probe a new address
+  Example: setaddr 1 confirm
+[I] help: OK (0), detail=0, effect=none
+> version
+  library: EE871-E2
+  lib_version: 1.1.0
+  commit: 0123456789abcdef0123456789abcdef01234567
+  clean: yes
+  framework: pc
+  fw_version: 1
+  target: host
+  board: a1b2c3
+  chip: EE871
+  start_writes: none
+[I] version: OK (0), detail=0, effect=none
+> status
+  state: READY
+  addr: 0
+  unclear flash write: no
+  job: none
+[I] status: OK (0), detail=0, effect=none
+> init
+[I] init: OK (0), detail=0, effect=none
+> begin
+[I] init: OK (0), detail=0, effect=none
+> settings
+  clock low: 100 us
+  clock high: 100 us
+  START hold: 100 us
+  STOP hold: 100 us
+  limit of a bit: 25000 us
+  limit of a byte: 35000 us
+  limit of a flash STOP: 350000 us
+  wait after a flash byte: 150 ms
+  wait after the interval: 300 ms
+  more tries after NACK: 0
+  failures until OFFLINE: 5
+  address for the next init: 0
+  clock phase for the next init: 100 us
+  retries for the next init: 0
+[I] settings: OK (0), detail=0, effect=none
+> caps
+  functions: 0xf7
+  modes: 0x03
+  special: 0x01
+  serial_number: yes
+  part_name: yes
+  set_address: yes
+  set_interval: yes
+  set_factor: yes
+  set_filter: yes
+  error_code: yes
+  low_power: yes
+  e2_priority: yes
+  auto_adjust: yes
+[I] caps: OK (0), detail=0, effect=none
+> bounds
+  control_read_us: 155610
+  co2_read_us: 311220
+  pointer_us: 190610
+  byte_read_us: 692440
+  byte_write_us: 1358050
+  interval_write_us: 2334880
+  offset_read_us: 1696100
+  calpoints_read_us: 2318540
+  offset_write_us: 3408540
+  part_name_write_us: 21728800
+  autoadjust_us: 2050490
+  begin_us: 5439430
+  probe_us: 622440
+  recover_us: 5439430
+  bus_reset_us: 3502110
+  resync_us: 190794660
+  sample_us: 1159270
+  calpoints_write_us: 6124640
+  date_read_us: 2007320
+  date_write_us: 4766590
+[I] bounds: OK (0), detail=0, effect=none
+> probe
+[I] probe: accepted, limit_ms=30000, cancel stops it
+  answers at: 0
+  this firmware starts at: 0
+  group: 0x0367
+  subgroup: 0x09
+  functions: 0xf7
+  modes: 0x03
+  special: 0x01
+  adjust: 0x08
+  points: 0x08
+  global_date: 0x01
+  co2_date: 0x08
+[I] probe: OK (0), detail=0, effect=none
+> probe 0
+  answers at: 0
+[I] probe: OK (0), detail=0, effect=none
+> probe 5
+  answers at: not read
+[E] probe: NACK (8), detail=0, effect=none, Control byte NACK
+> scan
+[I] scan: accepted, limit_ms=30000, cancel stops it
+  0
+  identity: ee871
+  look: OK
+[I] scan: OK (0), detail=0, effect=none, found=1
+> info
+  group: 0x0367
+  subgroup: 0x09
+  measured values: 0x08
+  firmware: 1
+  firmware_sub: 4
+[I] info: accepted, limit_ms=30000, cancel stops it
+  E2 specification: 4
+  serial: 31323334353637383930414243444546
+  part_name: EE871-HV1       
+  part_hex: 45453837312d48563120202020202020
+[I] info: OK (0), detail=0, effect=none
+> features
+  functions: 0xf7
+  modes: 0x03
+  special: 0x01
+  serial_number: yes
+  part_name: yes
+  set_address: yes
+  set_interval: yes
+  set_factor: yes
+  set_filter: yes
+  error_code: yes
+  low_power: yes
+  e2_priority: yes
+  auto_adjust: yes
+[I] features: accepted, limit_ms=30000, cancel stops it
+  offset and gain: 0x08
+  adjustment points: 0x08
+  global date: 0x01
+  date per value: 0x08
+[I] features: OK (0), detail=0, effect=none
+> read
+  CO2: 805 ppm
+  status: 0x00
+  co2_error: no
+[I] read: OK (0), detail=0, effect=none
+> read fast
+  CO2: 812 ppm
+  status: 0x00
+  co2_error: no
+[I] read fast: OK (0), detail=0, effect=none
+> unchecked
+  fast: 812 ppm
+  average: 805 ppm
+[I] unchecked: OK (0), detail=0, effect=none
+> flags
+  status: 0x00
+  co2_error: no
+[I] flags: OK (0), detail=0, effect=none
+> error
+  error_code: 0
+  error_text: no error
+  An old code stays here. It counts only while flags says co2_error: yes.
+[I] error: OK (0), detail=0, effect=none
+> result
+  for: 0
+  name: error
+  code: OK
+  detail: 0
+  effect: none
+  rows: 1
+[I] result: OK (0), detail=0, effect=none
+> config
+  interval: 15.0 s
+  factor: 0
+[I] config: accepted, limit_ms=30000, cancel stops it
+  filter: 0
+  mode: 0
+  offset: 0 ppm
+  gain * 32768: 32768
+  lower point: 0 ppm
+  upper point: 0 ppm
+  global_year: 0
+  global_month: 0
+  global_day: 0
+  co2_year: 0
+  co2_month: 0
+  co2_day: 0
+  part_hex: 45453837312d48563120202020202020
+  address in the flash: 0
+[I] config: OK (0), detail=0, effect=none
+> interval
+  interval: 15.0 s
+[I] interval: OK (0), detail=0, effect=none
+> interval 0015.0 confirm
+[I] interval: accepted, limit_ms=30000, cancel stops it
+[I] interval: OK (0), detail=0, effect=changed, verified=yes, writes=2
+> interval 20.0
+[W] would change: one setting in the flash of the probe is written
+[W] type: interval 20.0 confirm
+[E] interval: CONFIRM_MISSING (-), detail=0, effect=none, nothing was sent
+> interval 20.0 confirm
+[I] interval: accepted, limit_ms=30000, cancel stops it
+[I] interval: OK (0), detail=0, effect=changed, verified=yes, writes=2
+> interval 14.9 confirm
+[E] interval: BAD_ARGUMENT (-), detail=1, effect=none, usage: interval | interval <15.0..3600.0> confirm
+> operation
+  operation: interval
+  driver_effect: verified
+  result: OK
+  result_detail: 0
+  start: 0xc6
+  length: 2
+  requested: c800
+  observed: c800
+  requested_valid: 0x0003
+  observed_valid: 0x0003
+  attempted: 0x0003
+  possible: 0x0003
+  acknowledged: 0x0003
+  matched: 0x0003
+[I] operation: OK (0), detail=0, effect=none
+> factor
+  factor: 0
+[I] factor: OK (0), detail=0, effect=none
+> factor -2 confirm
+[I] factor: accepted, limit_ms=30000, cancel stops it
+[I] factor: OK (0), detail=0, effect=changed, verified=yes, writes=1
+> filter
+  filter: 0
+[I] filter: OK (0), detail=0, effect=none
+> filter 1 confirm
+[I] filter: accepted, limit_ms=30000, cancel stops it
+[I] filter: OK (0), detail=0, effect=changed, verified=yes, writes=1
+> mode
+  mode: 0
+[I] mode: OK (0), detail=0, effect=none
+> mode 1 confirm
+[I] mode: accepted, limit_ms=30000, cancel stops it
+[I] mode: OK (0), detail=0, effect=changed, verified=yes, writes=1
+> partname
+[I] partname: accepted, limit_ms=30000, cancel stops it
+  part_name: EE871-HV1       
+  part_hex: 45453837312d48563120202020202020
+[I] partname: OK (0), detail=0, effect=none
+> partname probe 1 confirm
+[I] partname: accepted, limit_ms=30000, cancel stops it
+[I] partname: OK (0), detail=0, effect=changed, verified=yes, writes=16
+> partname hex 70726f62652031000000000000000000 confirm
+[I] partname hex: accepted, limit_ms=30000, cancel stops it
+[I] partname hex: OK (0), detail=0, effect=changed, verified=yes, writes=16
+> setaddr
+  address in the flash: 0
+[I] setaddr: OK (0), detail=0, effect=none
+> offset
+  offset: 0 ppm
+[I] offset: OK (0), detail=0, effect=none
+> offset -20 confirm
+[I] offset: accepted, limit_ms=30000, cancel stops it
+[I] offset: OK (0), detail=0, effect=changed, verified=yes, writes=2
+> gain
+  gain * 32768: 32768
+[I] gain: OK (0), detail=0, effect=none
+> gain 32768 confirm
+[I] gain: accepted, limit_ms=30000, cancel stops it
+[I] gain: OK (0), detail=0, effect=changed, verified=yes, writes=2
+> calpoints
+[I] calpoints: accepted, limit_ms=30000, cancel stops it
+  lower point: 0 ppm
+  upper point: 0 ppm
+[I] calpoints: OK (0), detail=0, effect=none
+> calpoints 400 2000 confirm
+[I] calpoints: accepted, limit_ms=30000, cancel stops it
+[I] calpoints: OK (0), detail=0, effect=changed, verified=yes, writes=4
+> date co2
+  co2_year: 0
+  co2_month: 0
+  co2_day: 0
+[I] date co2: OK (0), detail=0, effect=none
+> date co2 26 12 31 confirm
+[I] date co2: accepted, limit_ms=30000, cancel stops it
+[I] date co2: OK (0), detail=0, effect=changed, verified=yes, writes=3
+> date global
+  global_year: 0
+  global_month: 0
+  global_day: 0
+[I] date global: OK (0), detail=0, effect=none
+> date global 26 12 31 confirm
+[I] date global: accepted, limit_ms=30000, cancel stops it
+[I] date global: OK (0), detail=0, effect=changed, verified=yes, writes=3
+> autoadjust
+  auto adjustment runs: no
+[I] autoadjust: OK (0), detail=0, effect=none
+> reg 198
+  value: 0xc8
+[I] reg: OK (0), detail=0, effect=none
+> reg 0xc6
+  value: 0xc8
+[I] reg: OK (0), detail=0, effect=none
+> reg dump 0 16
+[I] reg dump: accepted, limit_ms=30000, cancel stops it
+  0x00
+  data: 01040408080108f70301000000000000
+[I] reg dump: OK (0), detail=0, effect=none
+> reg dump 0xff 2
+[E] reg dump: BAD_ARGUMENT (-), detail=2, effect=none, the range ends behind 0xff
+> reg write 0xd3 2 confirm
+[I] reg write: accepted, limit_ms=30000, cancel stops it
+[I] reg write: OK (0), detail=0, effect=changed, verified=yes, writes=1
+> reg write 0xc0 1 confirm
+[E] reg write: BAD_ARGUMENT (-), detail=1, effect=none, this is the bus address, use setaddr
+> pointer 0
+[I] pointer: OK (0), detail=0, effect=none
+> control 7
+  value: 0x00
+[I] control: OK (0), detail=0, effect=none
+> word 0xe 0xf
+  value: 0x0325
+[I] word: OK (0), detail=0, effect=none
+> tx 0x71
+  bytes: 710071
+  acks: aan
+  pec: ok
+[I] tx: OK (0), detail=0, effect=none
+> tx 0x1
+[E] tx: BAD_ARGUMENT (-), detail=1, effect=none, two hex digits behind 0x
+> tx 0x1b
+  bytes: 1b
+  acks: n
+  pec: none
+[I] tx: OK (0), detail=0, effect=none
+> trace
+  510051 aan ok
+  510051 aan ok
+  510051 aan ok
+  510051 aan ok
+  50000050 aaaa ok
+  510152 aan ok
+  510455 aan ok
+  510455 aan ok
+  510859 aan ok
+  510859 aan ok
+  510152 aan ok
+  510859 aan ok
+  51f748 aan ok
+  510354 aan ok
+  510152 aan ok
+  510051 aan ok
+  510051 aan ok
+  510051 aan ok
+  510051 aan ok
+  510051 aan ok
+  510051 aan ok
+  10d302e5 aaaa ok
+  5000d323 aaaa ok
+  510253 aan ok
+  5000d323 aaaa ok
+  510253 aan ok
+  50000050 aaaa ok
+  710071 aan ok
+  e12506 aan ok
+  f103f4 aan ok
+  710071 aan ok
+  1b n none
+[I] trace: OK (0), detail=0, effect=none, frames=790
+> levels
+  clock: high
+  data: high
+[I] levels: OK (0), detail=0, effect=none
+> pins
+  clock_pulled: low
+  data_pulled: low
+  clock: high
+  data: high
+[I] pins: OK (0), detail=0, effect=none
+> listen 20
+[I] listen: accepted, limit_ms=2020, cancel stops it
+  clock_edges: 0
+  data_edges: 0
+[I] listen: OK (0), detail=0, effect=none
+> speeds
+[I] speeds: accepted, limit_ms=30000, cancel stops it
+  clock phase: 100 us
+  look: OK
+  clock phase: 150 us
+  look: OK
+  clock phase: 200 us
+  look: OK
+  clock phase: 250 us
+  look: OK
+  clock phase: 500 us
+  look: OK
+  clock phase: 995 us
+  look: OK
+[I] speeds: OK (0), detail=0, effect=none, good=6
+> busreset
+[W] would change: every device on these wires drops its frame
+[W] type: busreset confirm
+[E] busreset: CONFIRM_MISSING (-), detail=0, effect=none, nothing was sent
+> busreset confirm
+[I] busreset: OK (0), detail=0, effect=none
+> selftest
+[I] selftest: accepted, limit_ms=30000, cancel stops it
+  idle: OK
+  probe: OK
+  firmware: OK
+  e2_spec: OK
+  functions: OK
+  modes: OK
+  special: OK
+  adjust: OK
+  serial: OK
+  part_name: OK
+  stored_addr: OK
+  interval: OK
+  factor: OK
+  filter: OK
+  mode: OK
+  adjusting: OK
+  offset: OK
+  gain: OK
+  calpoints: OK
+  global_date: OK
+  co2_date: OK
+  fast: OK
+  average: OK
+  error: OK
+[I] selftest: OK (0), detail=0, effect=none, good=24, missing=0
+> stress 10
+[I] stress: accepted, limit_ms=38000, cancel stops it
+  1: 805 to 805 ppm, failed 0 of 10
+[I] stress: OK (0), detail=0, effect=none, ok=10, failed=0
+> stress mix 48
+[I] stress mix: accepted, limit_ms=222000, cancel stops it
+[I] stress mix: OK (0), detail=0, effect=none, ok=48, failed=0
+> stress 1000
+[I] stress: accepted, limit_ms=830000, cancel stops it
+>> status
+  state: READY
+  addr: 0
+  unclear flash write: no
+  job: stress
+[I] status: OK (0), detail=0, effect=none
+> >> interval
+[E] interval: BUSY (-), detail=0, effect=none, stress is running, use cancel
+> >> cancel
+[I] cancel: OK (0), detail=0, effect=none, stopped=stress
+> 
+  1: 805 to 805 ppm, failed 0 of 9
+[E] stress: CANCELLED (-), detail=0, effect=none, ok=9, failed=0, stopped by cancel
+> health
+  state: READY
+  failures in a row: 0
+  total_failed: 0
+  total_ok: 1322
+  last good transfer at: 21178 ms
+  last failed transfer at: 0 ms
+  last_error: OK
+  last_detail: 0
+  cleanup_error: OK
+  unclear flash write: no
+  dirty_error: OK
+  dirty_detail: 0
+  refused reads: 0
+  retries: 0
+  recovered: 0
+  exhausted: 0
+  retry_control: 0x00
+  retry_used: 0
+  retry_error: OK
+  retry_cleanup: OK
+  retry_blocked: no
+[I] health: OK (0), detail=0, effect=none
+> invalidate
+[I] invalidate: OK (0), detail=0, effect=none
+> interval
+  interval: 20.0 s
+[I] interval: OK (0), detail=0, effect=none
+> caps
+[E] caps: STATE_UNKNOWN (16), detail=0, effect=none, Type recover
+> recover
+[I] recover: OK (0), detail=0, effect=none
+> resync
+[I] resync: accepted, limit_ms=300000, cancel stops it
+[I] resync: OK (0), detail=0, effect=none
+> addr
+  selected: 0
+  used: 0
+[I] addr: OK (0), detail=0, effect=none
+> addr 1
+  selected: 1
+  used: 0
+[I] addr: OK (0), detail=0, effect=none
+> clock 200
+[I] clock: OK (0), detail=0, effect=none
+> retries 1
+[I] retries: OK (0), detail=0, effect=none
+> init
+[E] init: NACK (8), detail=0, effect=none, Control byte NACK
+> status
+  state: UNINIT
+  addr: 1
+  unclear flash write: no
+  job: none
+[I] status: OK (0), detail=0, effect=none
+> scan
+[I] scan: accepted, limit_ms=30000, cancel stops it
+  0
+  identity: ee871
+  look: OK
+[I] scan: OK (0), detail=0, effect=none, found=1
+> addr 0
+  selected: 0
+  used: none
+[I] addr: OK (0), detail=0, effect=none
+> clock 100
+[I] clock: OK (0), detail=0, effect=none
+> retries 0
+[I] retries: OK (0), detail=0, effect=none
+> init
+[I] init: OK (0), detail=0, effect=none
+> setaddr 1 confirm
+[I] setaddr: accepted, limit_ms=30000, cancel stops it
+  old_addr: 0
+  old_answers: yes
+  new_addr: 1
+  new_answers: no
+  The probe takes the new address when it is switched off and on. Then type addr, the new address and init.
+[I] setaddr: OK (0), detail=0, effect=changed, verified=yes, writes=1
+> status
+  state: READY
+  addr: 0
+  unclear flash write: no
+  job: none
+[I] status: OK (0), detail=0, effect=none
+> autoadjust start confirm
+[I] autoadjust start: accepted, limit_ms=30000, cancel stops it
+[I] autoadjust start: OK (0), detail=0, effect=changed, verified=yes, writes=1
+> autoadjust
+  auto adjustment runs: yes
+[I] autoadjust: OK (0), detail=0, effect=none
+> end
+[I] end: OK (0), detail=0, effect=none
+> read
+  CO2: not read
+[E] read: NOT_INITIALIZED (1), detail=0, effect=none, Driver not initialized
+> color on
+[I] color: OK (0), detail=0, effect=none
+> color off
+[I] color: OK (0), detail=0, effect=none
+> 

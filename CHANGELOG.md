@@ -19,10 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refusal checks `state()` itself, or stops its own traffic.
 - New error codes `STATE_UNKNOWN` and `ADDRESS_IN_USE` stand at the end of
   `Err`. `SettingsSnapshot` has the new field `capabilitiesKnown`.
-- CLI maintenance now requires clean persistent state and resolved operation
-  evidence. Recovery restores communication; resync proves current coherence,
-  not that a requested write or calibration succeeded. Applications own
-  reconciliation and candidate address sessions.
+- The console of the examples is new. Three words now mean something else:
+  `status`, `addr <n>` and `interval <n>`, see the table under Changed.
 
 ### Added
 
@@ -48,8 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional `Config::delayMs`, `yield` and `longDelaySliceMs` for post-write
   quiet waits. Slices default to 10 ms and accept 1..50 ms; null callbacks
   retain the microsecond fallback. Zero waits and existing timing limits remain
-  valid. Arduino and native IDF adapters provide cooperative callbacks without
-  changing protocol signaling, retry pauses or flash STOP timing.
+  valid. The console of the examples uses `delayMs` to stay usable during a write.
 - Cache-only `getLastPersistentOperation()` and `PersistentOperationResult`
   retain the latest outer mutation's requested/observed bytes, up to the
   16-byte part name, with partial progress, possible effects, ACK/readback
@@ -61,14 +58,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or state changes. It covers current retries, maintenance, lifecycle and all
   256 potential resync targets. Invalid inputs leave output unchanged. Callback
   execution and scheduler overhead remain outside this budget.
-- Both diagnostic CLIs expose `co2fastsample`, `co2avgsample`, cache-only
-  `operation` and bus-silent `bounds`. Maintenance guards block dirty state,
-  unmatched possible effects and possible address changes. The opted-in HIL
-  persistent plan requires fresh open `operation` admission before every write;
-  default, extended, niche and soak command sequences are unchanged.
+- Console commands for all that only the driver could do before: `init`, `end`,
+  `clock`, `retries`, `health`, `invalidate`, `operation`, `bounds`, `config`,
+  `calpoints <lower> <upper>`, `date co2`, `date global`, `partname hex`, `probe <0..7>`,
+  `listen`, `result`, `cancel` and `color`. `trace` shows the last 32 frames from
+  memory, so looking at them does not disturb the bus.
+- The examples take the address of the probe from the build define `EE871_E2_ADDRESS`.
+- CI builds the ESP-IDF example with 6.1 too.
 
 ### Changed
 
+- Both examples are the same console now, built from the shared parts of DriverBench
+  in `examples/common/testkit/`. Each command has a class, one end line with code,
+  detail and effect, and a form for programs. `help` lists the classes.
+- **Every command that writes to the probe needs the last word `confirm`.** Before, it
+  wrote at once. Its end says `verified=yes` only if the driver has read the bytes back.
+- `setaddr` asks the old and the new address after the write and says which one works.
+- `version` shows the commit with all 40 digits.
+- Words of the console that are gone or mean something else:
+
+  | Before | Now |
+  | --- | --- |
+  | `status` (status byte of the probe) | `flags`. `status` shows the driver and the running job |
+  | `addr`, `addr <n>` (address in the flash) | `setaddr`, `setaddr <n> confirm`. `addr <n>` only selects the address for the next `init` |
+  | `interval <n>` in tenths of a second | `interval <s> confirm` in seconds: 15.0 is the old 150 |
+  | `read`, `co2avg`, `co2fast` (value without the status) | `unchecked` |
+  | `co2avgsample`, `co2fastsample` | `read`, `read fast` |
+  | `drv`, `cfg`, `dirty` | `status`, `health`, `settings`, `caps` |
+  | `id`, `fw`, `e2spec`, `serial` | `info` |
+  | `reg read <a>` | `reg <a>` |
+  | `reg write` for 0xC0 and 0xD9 | refused, use `setaddr` and `autoadjust start` |
+  | `reg dump`, `stress`, `stress_mix` without numbers | `reg dump 0 256`, `stress 100`, `stress mix 100` |
+  | `ctrl`, `libtest` | `control <n>` |
+  | `u16`, `ptr`, `autoadj` | `word`, `pointer`, `autoadjust` |
+  | `tx 71`, `tx 171` | `tx 0x71`, and nothing else than two hex digits behind 0x |
+  | `buscheck`, `libreset` | `levels`, `busreset` |
+  | `diag`, `pintest`, `clocktest` | `levels`, `pins`, `selftest` |
+  | `timing` | `speeds` |
+  | `sniff`, `verbose`, `trace stats`, `trace clear` | `trace` |
+
+- Values that the console no longer shows: success rate in percent, duration and speed of
+  a stress run, its row for each kind of call, "ms ago", the gain as a factor, `online`,
+  `resyncNeeded`, maintenance admission, build time of library and firmware, chip revision,
+  flash and PSRAM size. On Arduino `fw_version` is the version of Arduino-ESP32 only.
 - **OFFLINE is only a label.** Before, every ordinary call failed at once until
   `recover()`. Now every call goes to the bus, and the next good transfer
   returns to READY.
@@ -113,6 +145,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sets OFFLINE independently of the threshold.
 - Fixed links in the generated Doxygen reference to guide sections, project
   files and vendor documents.
+- Faults of the old console that the new one does not have:
+  - `features` said OK although a later byte was not read, and mixed new bytes with
+    those of the start.
+  - `selftest` failed checks that it never ran, and skipped a mode that the
+    probe says it does not have.
+  - `error` showed an old code like a present one.
+  - `stress` with letters behind it ran on ESP-IDF. `tx`, `reg` and others took
+    negative or too long numbers for other ones. A zero byte hid the rest of a line.
+  - The trace showed writes with the fields of a read, mixed values of two probes,
+    and missed clocks that the probe had held. `tx` did not look if the clock was high.
+  - The serial monitor of the ESP32-S2 showed nothing, because it kept DTR low.
+  - `verbose 1` could stop all other commands. The mixed stress run gave all its
+    calls the same time.
 - Serial synchronization waits for a complete dirty-state response and its
   prompt even when a previous error is queued. Scheduled soak retries require
   a fully framed control-byte NACK. A missing prompt or conflicting replies
@@ -120,8 +165,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - HIL serial failures now produce a failed run with the transcript and both
   summaries. An operator interrupt retains captured output. A close error
   or interrupt preserves the original failure and completed command results.
-- The ESP-IDF example rejects extra arguments to `addr`, `interval`, `factor`,
-  `filter`, `mode`, `offset` and `gain` before calling a persistent setter.
 - PlatformIO now applies build timestamps and commit metadata only to
   project sources in the `post:` phase, avoiding repeated framework builds.
   A failed Git status check reports `unknown`.
@@ -133,7 +176,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are validated before a send. No automatic restoration is performed.
 - Clarified that persistent-operation `attemptedMask` includes a write procedure
   whose START fails before any frame is sent; possible effects remain separate.
-- Example health percentages use a 64-bit total to avoid counter-sum overflow.
 - HIL capture rejects missing, truncated or duplicate health records, incomplete
   stress totals and partial measurement/status values even after a CLI prompt.
   Incomplete summaries cannot reuse earlier results; soak synchronization
@@ -149,9 +191,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Archived completed prompts, audits, duplicate chapter notes, PDF transcriptions
   and the wireless-system guide in Git history. The [documentation index](docs/README.md)
   links the maintained guides, five wired-E2 sources and validation record.
-- Removed unused example logging and diagnostic options, duplicate trace state
-  and the unused serial-idle completion path. Live commands require a prompt.
-  The public driver API and runner command-line options are unchanged by this cleanup.
+- The helper headers of the old console in `examples/common/` and the separate pin
+  adapter in `examples/idf/common/`. `E2Gpio.h` and `E2Bus.h` serve both frameworks.
 
 The [software validation record](docs/EE871_E2_HARDWARE_VALIDATION_MATRIX.md#software-validation)
 identifies tested commits, local checks and terminal CI runs. These changes add

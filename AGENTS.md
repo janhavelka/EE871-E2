@@ -80,11 +80,13 @@ include/EE871/          - Public API headers only (Doxygen)
 src/                    - Implementation (.cpp)
 examples/
   01_*/
-  common/               - Example-only helpers (Log.h, BoardConfig.h, E2Transport.h,
-                          E2Diagnostics.h, BuildConfig.h)
-  idf/                  - Native ESP-IDF example project and E2 GPIO transport
-test/                   - Native unit tests plus fake transport support
-tools/                  - HIL runner, soak runner, contract-check and table-check scripts
+  common/               - Example-only: the console for both frameworks (Ee871Console),
+                          the two wires (E2Bus, E2Gpio), BoardConfig.h
+    testkit/            - Copy of the shared console from DriverBench. Never edit it here
+  idf/                  - Native ESP-IDF example project with the same console
+test/                   - Driver test, console test, model of the probe
+tools/                  - HIL runner, soak runner, contract-check and table-check scripts,
+                          testkit/ (copy of the shared runner)
 scripts/                - Version generator, portable PlatformIO wrapper
 docs/                   - Maintained docs, protocol reference, vendor PDFs/extracts
 platformio.ini
@@ -466,14 +468,13 @@ Release steps:
   behind injected callbacks/adapters/config.
 - Hardware validation and ESP-IDF build claims must not be invented. Record only
   commands and hardware scenarios that were actually run.
-- Arduino examples may use Arduino APIs.
-- ESP-IDF examples must be native IDF programs using `app_main`, native driver
-  headers, `esp_timer`, `vTaskDelay`, and fixed C buffers.
-- ESP-IDF examples must not include Arduino CLI source or use
+- Both examples run the same console. Its source in `examples/common/` includes no
+  framework header, only `E2Gpio.h` uses the GPIO driver of ESP-IDF, which Arduino has too.
+- ESP-IDF examples must be native IDF programs using `app_main` and native driver
+  headers.
+- ESP-IDF examples must not use
   `ArduinoCompat`, `IdfArduinoCompat`, `Arduino.h`, `Wire.h`, `String`,
   `Serial`, `TwoWire`, `HardwareSerial`, or Arduino-style facades.
-- Keep command parity through repo-local native command contracts/checks rather
-  than sharing Arduino implementation.
 
 ## Commit and pull request attribution
 

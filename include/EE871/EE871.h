@@ -94,6 +94,7 @@ struct AdjustmentDate {
   uint8_t day = 0;   ///< Day from 1 to 31.
 
   /// Check the month and day ranges only. All year bytes are accepted.
+  /// @return true if the month is 1..12 and the day 1..31.
   bool isValid() const {
     return month >= 1 && month <= 12 && day >= 1 && day <= 31;
   }
@@ -106,13 +107,13 @@ struct AdjustmentSupport {
   uint8_t globalDate = 0; ///< 0x05, global date.
   uint8_t co2Date = 0;    ///< 0x06, per-quantity dates.
 
-  /// Whether CO2 offset and gain are supported.
+  /// @return true if CO2 offset and gain are supported.
   bool hasCo2OffsetGain() const { return supportsCo2(offsetGain); }
-  /// Whether CO2 point storage is supported.
+  /// @return true if CO2 point storage is supported.
   bool hasCo2CalPoints() const { return supportsCo2(calPoints); }
-  /// Whether the global adjustment date is supported.
+  /// @return true if the global adjustment date is supported.
   bool hasGlobalAdjustmentDate() const { return globalDate == cmd::GLOBAL_DATE_MASK; }
-  /// Whether the CO2 adjustment date is supported.
+  /// @return true if the CO2 adjustment date is supported.
   bool hasCo2AdjustmentDate() const { return supportsCo2(co2Date); }
 
 private:
@@ -929,28 +930,41 @@ public:
   /// Store two unsigned ppm values in 0x5C..0x5F. This does not calibrate the probe.
   /// Maintenance only. Requires valid 0x04 bit 3. No ordering check is applied.
   /// Each byte is written and verified separately. Uncertainty marks all four dirty.
+  /// @param lower Lower point in ppm.
+  /// @param upper Upper point in ppm.
+  /// @return Status::Ok() when every byte verifies.
   Status writeCo2CalPoints(uint16_t lower, uint16_t upper);
 
   /// Read raw support bytes 0x03..0x06. Output changes only on success.
   /// Use the individual queries to check reserved bits and support.
+  /// @param[out] out The four bytes.
+  /// @return Status::Ok() when all four are read.
   Status readAdjustmentSupport(AdjustmentSupport& out);
 
   /// Read 0x80..0x82 when 0x05 is 0x01. Output changes only on success.
   /// Stored bytes can be invalid. Check AdjustmentDate::isValid().
+  /// @param[out] out Date as stored.
+  /// @return Status::Ok() when all three bytes are read.
   Status readGlobalAdjustmentDate(AdjustmentDate& out);
 
   /// Read 0x8C..0x8E when 0x06 advertises CO2 with clear reserved bits.
   /// Output changes only on success. Check AdjustmentDate::isValid() before use.
+  /// @param[out] out Date as stored.
+  /// @return Status::Ok() when all three bytes are read.
   Status readCo2AdjustmentDate(AdjustmentDate& out);
 
   /// Maintenance only. Store the global date after checking support at 0x05.
   /// Invalid dates return OUT_OF_RANGE before I/O. Verify each byte separately.
   /// An uncertain write marks all three bytes dirty.
+  /// @param date Date to store.
+  /// @return Status::Ok() when every byte verifies.
   Status writeGlobalAdjustmentDate(const AdjustmentDate& date);
 
   /// Maintenance only. Store the CO2 date after checking support at 0x06.
   /// Invalid dates return OUT_OF_RANGE before I/O. Verify each byte separately.
   /// An uncertain write marks all three bytes dirty.
+  /// @param date Date to store.
+  /// @return Status::Ok() when every byte verifies.
   Status writeCo2AdjustmentDate(const AdjustmentDate& date);
 
   // =========================================================================

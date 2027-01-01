@@ -130,7 +130,7 @@ def _macro_prefix(namespace: str) -> str:
 def _get_git_info(project_root: Path) -> Tuple[str, str]:
     try:
         commit_result = subprocess.run(
-            ["git", "rev-parse", "--short", "HEAD"],
+            ["git", "rev-parse", "HEAD"],
             cwd=project_root,
             capture_output=True,
             text=True,

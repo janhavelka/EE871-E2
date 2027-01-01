@@ -51,9 +51,6 @@ final implementation commit. Fix failures without weakening checks. The
 existing workflow runs on main/master pushes and pull requests; it has no
 manual dispatch trigger.
 
-The Python suite also compiles host fixtures. Put a C++17-capable `g++`
-on PATH before running it.
-
 ```bash
 python scripts/generate_version.py check
 python tools/check_core_timing_guard.py
@@ -75,6 +72,10 @@ installed `pio`.
 
 The files in `examples/common/testkit/`, `test/testkit/` and `tools/testkit/` are
 copies from DriverBench. Never edit them here. `check_copy.py` finds a change.
+
+A new or changed console command needs a line in `test/test_console/session.txt`.
+`pio test -e native -f test_console -a --write` writes the answers there and the
+command list in `README.md`. Read the difference before you commit it.
 
 Native ESP-IDF S2/S3 builds run in CI; see the
 [ESP-IDF guide](docs/IDF_PORT.md) for local reproduction. Generate the public

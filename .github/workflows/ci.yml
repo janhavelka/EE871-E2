@@ -72,6 +72,9 @@ jobs:
         target:
           - esp32s3
           - esp32s2
+        idf:
+          - v6.0.1
+          - v6.1
 
     steps:
       - name: Checkout repository
@@ -85,10 +88,10 @@ jobs:
       - name: Enforce IDF example contract
         run: python tools/check_idf_example_contract.py
 
-      - name: Build IDF basic bringup for ${{ matrix.target }}
+      - name: Build IDF basic bringup for ${{ matrix.target }} with ${{ matrix.idf }}
         uses: espressif/esp-idf-ci-action@v1
         with:
-          esp_idf_version: v6.0.1
+          esp_idf_version: ${{ matrix.idf }}
           target: ${{ matrix.target }}
           path: examples/idf/basic_bringup
 

@@ -136,8 +136,7 @@ available before initialization with no callbacks installed. It returns a
 checked `uint64_t` microsecond sum in `OperationTimingBound::requestedDelayUs`,
 without issuing protocol operations. The [README derivation](../README.md#programmatic-requested-delay-bounds)
 maps every selector to current transfer paths, including address/range checks.
-Both example CLIs expose this calculation through `bounds`; their `timing`
-command remains a live bus test.
+The console of the examples shows it with `bounds`.
 
 The contract is the sum of maximum requested protocol waits/delays under the
 configured callback contract. Byte budgets already include nominal setup,
