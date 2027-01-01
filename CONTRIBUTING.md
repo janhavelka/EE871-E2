@@ -60,6 +60,7 @@ python tools/check_core_timing_guard.py
 python tools/check_driver_tables.py
 python tools/check_cli_contract.py
 python tools/check_idf_example_contract.py
+python tools/testkit/check_copy.py
 python -m unittest discover -s test -p "test_*.py"
 pio test -e native
 pio run -e ex_bringup_s3
@@ -71,6 +72,9 @@ git diff --check
 On Windows, run PlatformIO through the portable wrapper `scripts\pio.cmd`
 (for example `.\scripts\pio.cmd test -e native`) instead of a globally
 installed `pio`.
+
+The files in `examples/common/testkit/`, `test/testkit/` and `tools/testkit/` are
+copies from DriverBench. Never edit them here. `check_copy.py` finds a change.
 
 Native ESP-IDF S2/S3 builds run in CI; see the
 [ESP-IDF guide](docs/IDF_PORT.md) for local reproduction. Generate the public
