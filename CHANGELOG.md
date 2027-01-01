@@ -64,8 +64,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `listen`, `result`, `cancel` and `color`. `trace` shows the last 32 frames from
   memory, so looking at them does not disturb the bus.
 - `tools/run_ee871_hil.py` tests a probe on a board, Arduino or ESP-IDF. It sends every
-  command of the console, compares all settings after each change, puts them back and
-  ends with one verdict and exit code. Nothing is stored without `--allow-stored`. The
+  command of the console, compares all settings after each change, puts them back,
+  compares all 256 bytes of the probe at the end and gives one verdict and exit code.
+  Nothing is stored without `--allow-stored`. The
   [hardware test guide](docs/EE871_E2_HIL_RUNNER.md) says what to wire and how to start.
   `tools/test_ee871_plan.py` runs the same plan in CI against the console with a
   model of the probe, also with faults that it must find.
@@ -165,6 +166,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - PlatformIO now applies build timestamps and commit metadata only to
   project sources in the `post:` phase, avoiding repeated framework builds.
   A failed Git status check reports `unknown`.
+- `scripts/generate_version.py` reports `unknown` for commit and state if the library lies
+  inside of another repository. Before, it reported those of the outer one.
 - Clarified that persistent-operation `attemptedMask` includes a write procedure
   whose START fails before any frame is sent; possible effects remain separate.
 

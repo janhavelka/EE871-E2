@@ -443,7 +443,10 @@ range validation to the caller. `readErrorCode()` requires bit 7.
 `writeBusAddress()` reads `0xC0` first, so that no unused pointer is left: with a
 fresh one the probe was seen to acknowledge the next control byte for any
 address. Then it reads the group byte at the new address. An answer there
-returns `ADDRESS_IN_USE` and nothing is written. It verifies the stored value
+returns `ADDRESS_IN_USE` and nothing is written. No answer does not prove that the
+address is free: a probe can refuse to answer while it measures (E2 v4.1, 2.4.1.4).
+Two probes would then end at the same address, so change an address only with one probe
+on the wires. The call verifies the stored value
 using the configured session address. It does not retarget the session, and the retained vendor sources do
 not establish when the new address becomes active. A lost response after the
 write can therefore leave persistent state dirty; establish the responding

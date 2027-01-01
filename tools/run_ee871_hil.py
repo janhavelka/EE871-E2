@@ -31,6 +31,9 @@ NO_ERROR = dict(fields=dict(co2_error="no"))
 CALL_MS = 30000             # limit of a command of the console that becomes a job by itself
 DRIVER = dict(state=["status", "settings"])
 DRIVER_BACK = ["addr {next_addr}", "clock {next_clock_us}", "retries {next_retries}", "init"]
+# The probe may change these places by itself: the code of its last error, and the byte that says if an auto adjustment runs. Nobody has compared
+# all 256 bytes of a real probe yet, so a good one can show that more belong here
+CHANGE_ALONE = (0xC1, 0xD9)
 
 
 # ---------------------------------------------------------------- steps
@@ -49,11 +52,6 @@ def put(command, **after):
 
 def job(command, limit_ms=CALL_MS, **fields):
     return dict(command=command, job=True, limit_ms=limit_ms, expect=dict(fields=fields))
-
-
-def soaked(command, **more):
-    """A healthy probe refuses the fast value about 5 times in 1000 reads (11 of 2400), so the runner may ask again in 1 % of the cycles."""
-    return dict(command=command, again="NACK", **more)
 
 
 # ---------------------------------------------------------------- the plan
@@ -81,6 +79,11 @@ def plan(bench):
         low, high = bench.get("ranges", {}).get("co2_ppm", [0, 65535])
         value = int(answer["value"], 16)
         return None if low <= value <= high else f"{value} ppm, {low} to {high} wanted"
+
+    def unchanged(answer, saved):
+        """All 256 bytes are as in the first dump, not only the settings."""
+        old, now = (bytes.fromhex("".join(dump[f"data.{i}"] for i in range(16))) for dump in (saved["memory"], answer))
+        return ", ".join(f"0x{i:02x} was {a:02x} and is {b:02x}" for i, (a, b) in enumerate(zip(old, now)) if a != b and i not in CHANGE_ALONE) or None
 
     def stored(place, field, values, command, during=(), **more):
         """Write a value, look at it, put the old one back."""
@@ -143,17 +146,18 @@ def plan(bench):
         library="EE871-E2", chip="EE871", start_writes="none", commands=COMMANDS, config=dict(read=["config"]), not_tested=not_tested,
         not_restorable=["counters of health", "last flash write of the driver"],
         cases=[
+            # nobody has to start the ESP32 again before a run, so the driver may still know an error and a write of the run before. A good read ends DEGRADED
             dict(id="start", kind="check", steps=[
-                ask("status", state="READY", addr=str(here), dirty="no"), ask("settings", low_us="100", high_us="100", retries="0"),
-                ask("addr", addr=str(here), used=str(here)), ask("health", state="READY", failures="0", last_error="OK", cleanup_error="OK", dirty="no"),
-                ask("caps", functions=who["functions"], modes=who["modes"], special=who["special"]), ask("operation", operation="none", driver_effect="none"), ask("bounds")]),
+                ask("reg 7", value=who["functions"]), ask("status", state="READY", addr=str(here), dirty="no"), ask("settings", low_us="100", high_us="100", retries="0"),
+                ask("addr", addr=str(here), used=str(here)), ask("health", state="READY", dirty="no"),
+                ask("caps", functions=who["functions"], modes=who["modes"], special=who["special"]), ask("operation"), ask("bounds")]),
             dict(id="identity", kind="check", steps=[
                 ask("features", **can), ask("info", group=who["group"], subgroup=who["subgroup"]),
                 ask(f"probe {here}", addr=str(here)), job("scan", found=str(1 + len(others))), job("speeds", good="6"), *nobody]),
             dict(id="bytes", kind="check", steps=[
                 ask("reg 7", value=who["functions"]), ask("reg dump 7 3", data="".join(who[name][2:] for name in ("functions", "modes", "special"))),
                 ask("reg 198", more=dict(save="byte 198")), ask("reg 0198", more=dict(same="byte 198")), ask("reg 0xc6", more=dict(same="byte 198")),
-                ask("reg dump 0 256"), ask("word 1 4", value=who["group"]), ask("control 1", value="0x" + who["group"][4:]), ask("control 2", value=who["subgroup"]),
+                ask("reg dump 0 256", more=dict(save="memory")), ask("word 1 4", value=who["group"]), ask("control 1", value="0x" + who["group"][4:]), ask("control 2", value=who["subgroup"]),
                 # the probe keeps the pointer until the next custom read, so that one comes at once
                 ask("pointer 7"), ask(f"tx 0x{0x51 | here << 1:02x}", acks="aan", pec="ok"), ask(f"tx 0x{0x11 | here << 1:02x}", more=dict(judge=read_frame)), ask("trace")]),
             # the driver reads interval and filter of every probe
@@ -170,10 +174,11 @@ def plan(bench):
             dict(id="cancel", kind="check", command="stress mix 10000", job=True, limit_ms=CALL_MS + 10000 * 4000, cancel_ms=500, expect=dict(code="CANCELLED")),
             # up to 10 s after power on the status says error and the value is 0
             dict(id="warm up", kind="check", steps=[dict(command="flags", until=dict(co2_error="no"), tries=15, wait_ms=1000), ask("error", "OK" if has("functions", 0x80) else "NOT_SUPPORTED")]),
-            # the fast value only once in a cycle, and enough cycles: then a healthy probe stays below the 1 %
+            # A healthy probe refused 11 of 480 fast values (2.3 %), read once a minute, and no average or status byte. After a refused fast value the
+            # runner may ask again, but in 1 % of the cycles at most. With 2.3 % this case fails. Nobody knows the rate at one read each 2 s
             dict(id="co2", kind="soak", cycles=1000, cycle_ms=2000, cycle=[
-                soaked("read", expect=NO_ERROR, measured=["co2_ppm"]), soaked("read fast", expect=NO_ERROR, measured=["co2_ppm"]),
-                soaked("flags", expect=NO_ERROR), soaked("control 7", expect=dict(fields=dict(value="0x00")))]),
+                dict(command="read", expect=NO_ERROR, measured=["co2_ppm"]), dict(command="read fast", again="NACK", expect=NO_ERROR, measured=["co2_ppm"]),
+                dict(command="flags", expect=NO_ERROR), dict(command="control 7", expect=dict(fields=dict(value="0x00")))]),
             dict(id="stop and start", kind="check", **DRIVER, own=["state"], restore=["init"], steps=[
                 ask("end"), ask("probe", **who), *refused("NOT_INITIALIZED", "interval", "config", "reg 0", "recover"), ask("status", state="UNINIT"),
                 ask("init"), ask("status", state="READY"), ask("init"), ask("recover"), ask("probe", **who)]),
@@ -187,10 +192,11 @@ def plan(bench):
                 *([ask(f"addr {silent}"), ask("init", "NACK"), ask(f"addr {here}"), ask("init")] if nobody else []),
                 job("selftest", missing=str(len(set(missing) - {"interval", "filter"}) + [has("special", 0x01), has("functions", 0x01), has("functions", 0x80)].count(False))),
                 job("stress 300", CALL_MS + 300 * 800, ok="300", failed="0"), job("stress mix 240", CALL_MS + 240 * 4000, ok="240", failed="0"),
-                ask("health", state="READY", failures="0", exhausted="0", nacks=[0, 10])]),
+                ask("health", state="READY", failures="0", last_error="OK", cleanup_error="OK", exhausted="0", nacks=[0, 10])]),
             dict(id="bus reset", kind="check", steps=[ask("busreset confirm"), ask("probe", **who)]),
             *([dict(id="refused writes", kind="check", place="nothing", writes=0, steps=refused("NOT_SUPPORTED", *refusals))] if refusals else []),
             *cases,
+            dict(id="memory", kind="check", command="reg dump 0 256", limit_ms=CALL_MS, same="memory", free=[f"data.{i}" for i in range(16)], judge=unchanged),
         ],
     )
 

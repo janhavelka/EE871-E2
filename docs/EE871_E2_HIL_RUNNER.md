@@ -58,7 +58,7 @@ ESP-IDF example. `--help` lists all options.
 | `--allow-setting` | Settings of the driver, for example its clock |
 | `--allow-bus` | Nine clocks and a STOP |
 | `--allow-stored` | Settings in the flash of the probe. Each one is written, compared and put back |
-| `--allow-address` | Another bus address, if the probe can have one, and back |
+| `--allow-address` | Another bus address, if the probe can have one, and back. Every other probe on the wires must stand in `other_devices`, because one that measures at this moment can be overlooked |
 | `--full` | All that the bench file allows |
 | `--soak-cycles <N>`, `--soak-seconds <S>` | A longer soak, up to 7 days. Each cycle reads both CO2 values and the status |
 | `--command-limit-s <S>` | The limit for commands without their own one, 5 s. It also counts for the write-back of a setting, see below |
@@ -76,18 +76,26 @@ says nothing about. Store the result of the newest full run for each target and
 framework as `docs/hil/<run_id>.json` and add a line to the validation matrix.
 
 The runner opens the port once. If opening it or anything else restarts the ESP32, the
-run ends with FAIL, because each start has its own number.
+run ends with FAIL, because each start has its own number. Between two runs nobody has
+to start the ESP32 again.
 
 ## What the plan knows about the probe
 
 - After power on the value is 0 ppm and the status says error for about 5 s. The plan
   waits up to 15 s for a good status. Later a 0 or an error fails the soak, so it finds
   a restart of the probe alone.
-- A healthy probe refuses the fast CO2 value about 5 times in 1000 reads with a NACK. The
-  soak reads it once in a cycle and asks again after a NACK, but at most in 1 % of its
-  cycles, and the result counts it. So do not make the soak shorter than 1000 cycles.
-  The jobs `stress` and `stress mix` run with two retries of the driver, which
-  `health` counts.
+- A healthy probe can refuse the fast CO2 value with a NACK. In the soak of July 30 it
+  refused 11 of 480 fast reads (2.3 %), one read a minute, and never the average or the
+  status. The soak of this plan reads the fast value once in a cycle and asks once again
+  after a NACK, but at most in 1 % of its cycles, which is the limit of the shared runner.
+  With the 2.3 % of July 30 the case `co2` fails. How often a probe refuses at one read each
+  2 s is not known. `asked_again` in `result.json` counts it. With fewer than 100 cycles the
+  runner never asks again. Each other refused read fails the soak at once. The jobs
+  `stress` and `stress mix` run with two retries of the driver, which `health` counts.
+- The last case `memory` reads all 256 bytes again and compares them with those of the
+  start, so it also finds a write to a wrong place. It leaves out `0xc1`, the code of the
+  last error, and `0xd9`, which says if an auto adjustment runs, because the probe changes
+  both by itself. If the case fails, the result names the places.
 - Right after `pointer` the probe answers also at a wrong address, with a wrong
   checksum. This was seen on September 11. So the plan always reads the byte first.
 - A value that was just written is the setting, not the result: a new interval or
@@ -96,21 +104,34 @@ run ends with FAIL, because each start has its own number.
 ## When a run was stopped
 
 - After Ctrl+C or a lost port the runner puts the settings back itself. If it was
-  killed, start it again with `--restore-from <FOLDER>`. This run says FAIL if it
-  first had to start the driver. `restore: equal` is what counts.
+  killed, start it again with `--restore-from <FOLDER>`. `restore: equal` says that the
+  settings are back, also if the run says FAIL.
+- If this run says BLOCKED `chip`, or `restore: open` with NOT_INITIALIZED in `result.json`,
+  then the driver does not run at the address of the probe. This happens for example if
+  the ESP32 was started again while the probe had another address. Type `scan`, `addr` with
+  the address that it shows, and `init`. Then start the runner with `--restore-from` again.
+- If `scan` then still shows the other address, the probe takes the old one only at its
+  next start. Switch the probe off and on, type `addr` with the old address and `init`,
+  and start a new run.
 - The part name is 16 bytes, and writing it back takes 3 s. If the probe holds the clock
   for long it can need more than the limit of 5 s. Then use `--command-limit-s 10`.
-- If the ESP32 was restarted while the probe had another address, nobody answers at
-  the address of the firmware. Type `scan`, then `addr` with the address that it shows,
-  then `init`, and start the runner with `--restore-from`.
 
 ## On this PC
 
 `python tools/test_ee871_plan.py` runs the same plan against the console with a model of
 the probe: good probes with many and few functions, one fault each that must not
-pass, and runs that are stopped in the middle. CI runs it too. With `--program <FILE>`
-it only builds this console, which the runner takes with its own `--program <FILE>`.
-This is no hardware evidence.
+pass, runs that are stopped in the middle, and four runs on one console. CI runs it too.
+With `--program <FILE>` it only builds this console, which the runner takes with its own
+`--program <FILE>`. This is no hardware evidence.
+
+## What the first runs on a board must show
+
+- How often the probe refuses the fast value at one read each 2 s: `asked_again`.
+- Which of the 256 bytes change by themselves. On a real probe only 30 were compared until
+  now. If `memory` fails, read the named places some times with `reg`. One that changes
+  without a write belongs into `CHANGE_ALONE` in `tools/run_ee871_hil.py`.
+- When a probe takes a new address, at once or at its next start. The probe of the tests
+  until now cannot change its address.
 
 ## What only a person with instruments can see
 

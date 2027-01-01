@@ -41,7 +41,9 @@ the [console test](https://github.com/janhavelka/EE871-E2/blob/main/test/test_co
 | Recovery is atomic and a failed one sets OFFLINE | `test_failed_recovery_is_atomic_and_sets_offline` |
 | A command stores nothing without `confirm` or with a wrong word | `test_nothing_is_sent_without_confirm`, `test_wrong_words_send_nothing` |
 | No wrong bit on the wires makes a wrong answer of the console | `test_one_wrong_bit_never_makes_a_wrong_answer` |
-| The hardware plan finds a setting that was not written, a restart of the probe and too many refused reads | `interval writes nothing`, `the probe starts again in the soak`, `two of 100 reads are refused` |
+| The hardware plan finds a setting that was not written, a restart of the probe and too many refused reads | `interval writes nothing`, `the probe starts again in the soak`, `two of 100 fast values are refused`, `one average is refused` |
+| The hardware plan finds a changed byte that is no setting | `the serial number changes`, `a support byte changes`, `a reserved byte changes` |
+| A good board passes again without a new start of the ESP32 | `four runs on one console`, `the driver had an error before the run` |
 | A run that is stopped puts the settings and the address back | `Ctrl+C at a new address`, `port lost after a date`, `runner killed after a raw byte` |
 
 ## September 11 Targeted HIL at 32dfb06
@@ -353,7 +355,7 @@ The library defaults to one frame attempt. An application can explicitly set
 successful STOP and idle checks, with a fixed 1 ms HAL pause and optional
 `allowReadRetry` veto. Identity/custom reads, writes, PEC failures and timeouts
 are not retried. Record the actual retry configuration. The soak of the hardware
-test plan asks again itself, at most in 1 % of its cycles.
+test plan asks again itself after a refused fast value, at most in 1 % of its cycles.
 
 For each new record, include date/time and operator, exact commit and dirty
 state, firmware timestamp/hash, build platform, board/target, sensor identity,

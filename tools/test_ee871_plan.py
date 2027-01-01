@@ -1,8 +1,14 @@
 """Tests the plan of run_ee871_hil.py on this PC, against the shipped console with a model of the probe. Needs g++ (or CXX).
 Usage: python tools/test_ee871_plan.py [part of a name ...], or --program FILE to build only the program."""
+import contextlib
+import io
+import os
 import sys
+import tempfile
 from pathlib import Path
 
+from run_ee871_hil import plan
+from testkit import cli, ports
 from testkit.plan_test import SETTINGS, Run, main
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -60,7 +66,13 @@ RUNS = [
     Run("a probe that takes a new address at its next start", PROGRAM, "probe.setDeviceAddress(probe.memory(cmd::CUSTOM_BUS_ADDRESS));", "", **probe(*FULL)),
     Run("all eight addresses are in use", **probe(*FULL, others=7)),
     Run("a probe at address 3, and another one at 4", "examples/common/BoardConfig.h", "#define EE871_E2_ADDRESS 0", "#define EE871_E2_ADDRESS 3", **probe(*FULL, others=1, here=3)),
-    Run("one of 100 reads is refused", **when("read", 7, "chip.nackNextReadMainCommand(0xE);"), options=CO2, arguments=KEPT),
+    Run("one of 100 fast values is refused", **when("read fast", 7, "chip.nackNextReadMainCommand(0xC);"), options=CO2, arguments=KEPT),
+    Run("the driver had an error before the run", PROGRAM, "  console.start();\n", """  console.start();
+  uint16_t ppm = 0;
+  probe.nackNextReadMainCommand(0xC);
+  (void)console.driver.readCo2Fast(ppm);
+"""),
+    Run("one fast value of stress is refused", **when("stress 300", 1, "chip.nackNextReadMainCommand(0xC);"), arguments=KEPT),
     Run("the probe is still warming up", **when("flags", "n", "chip.setStatus(n < 4 ? 8 : 0);"), arguments=KEPT),
     # ---------------------------------------------------------------- the console says something that is not true
     *(writes_nothing(*x) for x in (("setInterval", "interval"), ("setFactor", "factor"), ("setFilter", "filter"), ("setMode", "mode"), ("setOffset", "offset"), ("setGain", "gain"),
@@ -89,8 +101,10 @@ RUNS = [
     Run("a second probe", arguments=(SETTINGS, "93000008080108", "1"), found_by="identity"),
     Run("the probe starts again in the soak", **when("read", 7, "chip.setStatus(8), chip.setMv3(0), chip.setMv4(0);"), found_by="co2", arguments=KEPT),
     Run("the probe stays in its warm up", **when("flags", 1, "chip.setStatus(8);"), found_by="warm up", arguments=KEPT),
-    Run("a read is refused two times in a row", **when("read", 7, "chip.nackNextReadMainCommand(0xE, 2);"), options=CO2, found_by="co2", arguments=KEPT),
-    Run("two of 100 reads are refused", **when("read", 7, "chip.nackNextReadMainCommand(0xE), n = 0;"), options=CO2, found_by="co2", arguments=KEPT),
+    Run("a fast value is refused two times in a row", **when("read fast", 7, "chip.nackNextReadMainCommand(0xC, 2);"), options=CO2, found_by="co2", arguments=KEPT),
+    Run("two of 100 fast values are refused", **when("read fast", 7, "chip.nackNextReadMainCommand(0xC), n = 0;"), options=CO2, found_by="co2", arguments=KEPT),
+    Run("one average is refused", **when("read", 7, "chip.nackNextReadMainCommand(0xE);"), options=CO2, found_by="co2", arguments=KEPT),
+    Run("one status byte is refused", **when("flags", 7, "chip.nackNextReadMainCommand(0x7);"), options=CO2, found_by="co2", arguments=KEPT),
     Run("one wrong bit in the soak", **when("flags", 5, "wires_.wrongFrame = wires_.frames + 1, wires_.wrongClock = 12, wires_.isFromProbe = true;"), found_by="co2", is_short=True, arguments=KEPT),
     Run("an impossible CO2 value", **when("read", 7, "chip.setMv4(9000);"), found_by="co2"),
     Run("the probe is gone during stress", **when("stress 300", 1, "chip.setDevicePresent(false);"), found_by="driver settings"),
@@ -98,6 +112,10 @@ RUNS = [
     Run("the probe refuses one byte of the gain", **when("gain 32000 confirm", 1, "chip.failNextWriteToAddress(0x5B);"), found_by="gain"),
     Run("one byte of the part name cannot change", PROGRAM, FRAME, f"{FRAME} probe.setMemory(0xB5, '1');", "partname"),
     Run("the filter changes by itself", **when("gain 32000 confirm", 1, "chip.setMemory(0xD3, 9);"), found_by="restore"),
+    # no setting, so only the look at all bytes finds it
+    *(Run(f"{name} changes", **when("gain 32000 confirm", 1, f"chip.setMemory({place}, 9);"), found_by="memory") for name, place in
+      (("the serial number", "0xA3"), ("a support byte", "0x07"), ("a reserved byte", "0x20"), ("the last byte", "0xFF"))),
+    Run("the error code changes", **when("gain 32000 confirm", 1, "chip.setMemory(0xC1, 9);"), arguments=()),
     # ---------------------------------------------------------------- the ESP32 or its line does something wrong
     Run("the ESP32 starts again", PROGRAM, "  port.run([&] {\n    console.poll();", """  while (wires.frames < 20000) console.poll();
   Ee871Console second(console.board);
@@ -127,8 +145,53 @@ RUNS = [
     Run("runner killed after a bus reset", stop=("release", "busreset confirm"), arguments=KEPT),
 ]
 
+SCRIPT, BENCH, OPTIONS = "tools/run_ee871_hil.py", "docs/hil/bench.example.json", ("--full", "--soak-cycles", "20")
+
+
+def on_one_console(program, folder):
+    """Nobody starts the ESP32 again between two runs, so the driver still knows its last error and its last write. The whole plan as new, after a good
+    run, stopped by Ctrl+C, and after that. Returns what is wrong."""
+    boards, stop = [], ""
+
+    class Board(ports.ProgramPort):
+        def open(self):
+            return bool(self.link) or super().open()
+
+        def close(self):
+            """The console goes on."""
+
+        def write(self, line):
+            super().write(line)
+            self.interrupts.count += bool(stop) and f" {stop} *" in line
+
+    def same_board(*how):
+        boards[:] = boards or [Board(*how)]
+        _, boards[0].person, boards[0].interrupts, boards[0].note = how
+        return boards[0]
+
+    cli.ProgramPort = same_board
+    os.environ.update(HOME=str(folder), USERPROFILE=str(folder))        # the claim of the board lies there
+    for name, stop, wanted in (("first run", "", 0), ("second run", "", 0), ("run with Ctrl+C", "gain 32000 confirm", 3), ("run after Ctrl+C", "", 0)):
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            code = cli.main(dict(normal=plan), ROOT / SCRIPT, ["--bench", str(ROOT / BENCH), "--framework", "arduino", "--expect-commit", COMMIT, "--out", str(folder), *OPTIONS,
+                                                              "--program", program])
+        if code != wanted:
+            break
+    boards[0].link.close()
+    return "" if code == wanted else f"{name}: exit code {code}\n{said.getvalue()[-3000:]}"
+
+
 if __name__ == "__main__":
-    sys.exit(main(ROOT, "tools/run_ee871_hil.py", "docs/hil/bench.example.json", RUNS, COMMIT, options=("--full", "--soak-cycles", "20"),
-                  sources=["src/EE871.cpp", "examples/common/testkit/testkit_console.cpp", "examples/common/E2Bus.cpp", CONSOLE, PROGRAM],
-                  flags=["-std=c++17", "-O1", "-Iinclude", "-Iexamples", "-Iexamples/common", "-Iexamples/common/testkit"],
-                  never_sent=["command color <on|off>"], args=sys.argv[1:]))
+    def programs(args):
+        return main(ROOT, SCRIPT, BENCH, RUNS, COMMIT, options=OPTIONS, never_sent=["command color <on|off>"], args=args,
+                    sources=["src/EE871.cpp", "examples/common/testkit/testkit_console.cpp", "examples/common/E2Bus.cpp", CONSOLE, PROGRAM],
+                    flags=["-std=c++17", "-O1", "-Iinclude", "-Iexamples", "-Iexamples/common", "-Iexamples/common/testkit"])
+
+    bad = programs(sys.argv[1:])
+    if not sys.argv[1:]:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as name:
+            programs(["--program", f"{name}/console.exe"])
+            wrong = on_one_console(f"{name}/console.exe", Path(name))
+        print(f"{'BAD ' if wrong else 'good'} four runs on one console {wrong}")
+        bad = bad or bool(wrong)
+    sys.exit(bad)

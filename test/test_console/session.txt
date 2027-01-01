@@ -52,7 +52,7 @@
   partname <name:text 16> confirm  - [stored] Write the part name, zeros behind it
   partname hex <data:hex 16..16> confirm - [stored] Write the 16 bytes of the part name
   setaddr                          - [read] Address in the flash
-  setaddr <0..7> confirm           - [address] Give the probe a new address
+  setaddr <0..7> confirm           - [address] Give the probe a new address, with no other probe on the wires
 [adjust]
   offset                           - [read] Offset of CO2
   offset <-32768..32767> confirm   - [stored] Set the offset of CO2 in ppm
@@ -97,7 +97,7 @@ Usage: setaddr <0..7> confirm
   Effect: address
   Group: flash
   Aliases: none
-  Text: Give the probe a new address
+  Text: Give the probe a new address, with no other probe on the wires
   Example: setaddr 1 confirm
 [I] help: OK (0), detail=0, effect=none
 > version

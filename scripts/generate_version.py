@@ -130,14 +130,17 @@ def _macro_prefix(namespace: str) -> str:
 def _get_git_info(project_root: Path) -> Tuple[str, str]:
     try:
         commit_result = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
+            ["git", "rev-parse", "--show-prefix", "HEAD"],
             cwd=project_root,
             capture_output=True,
             text=True,
             timeout=2,
             check=False,
         )
-        commit = commit_result.stdout.strip() if commit_result.returncode == 0 else "unknown"
+        # The first line is the folder inside of a repository around the library, whose commit says nothing about the library.
+        if commit_result.returncode != 0 or not commit_result.stdout.startswith("\n"):
+            return "unknown", "unknown"
+        commit = commit_result.stdout.strip()
 
         status_result = subprocess.run(
             ["git", "status", "--porcelain", "--untracked-files=no"],

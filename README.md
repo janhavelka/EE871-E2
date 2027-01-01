@@ -677,8 +677,10 @@ that a failed calibration request ran or succeeded. Applications must compare
 against their own expected baseline before trusting the outcome. Unrelated
 reads and later successful writes do not clear earlier uncertainty.
 
-`writeBusAddress()` first reads `0xC0` and then asks the new address. If anybody
-answers there, it returns `ADDRESS_IN_USE` and writes nothing. No document says
+Change an address only with one probe on the wires. `writeBusAddress()` first reads
+`0xC0` and then asks the new address. If anybody answers there, it returns
+`ADDRESS_IN_USE` and writes nothing. But a second probe can refuse to answer while it
+measures, and then both would end at the same address. No document says
 when the probe takes the new address, so the session keeps the old one. Look
 for the probe at both addresses afterwards, and call `end()` and `begin()` if it
 answers at the new one. Matching `0xC0` readback verifies only the stored byte.
@@ -805,7 +807,7 @@ beside it.
   partname <name:text 16> confirm  - [stored] Write the part name, zeros behind it
   partname hex <data:hex 16..16> confirm - [stored] Write the 16 bytes of the part name
   setaddr                          - [read] Address in the flash
-  setaddr <0..7> confirm           - [address] Give the probe a new address
+  setaddr <0..7> confirm           - [address] Give the probe a new address, with no other probe on the wires
 [adjust]
   offset                           - [read] Offset of CO2
   offset <-32768..32767> confirm   - [stored] Set the offset of CO2 in ppm
@@ -849,10 +851,11 @@ Some things to know:
   disturb the bus: the bytes, `a` for acknowledged or `n` for not, and the
   checksum.
 - A value that this probe does not have is `none`, in `selftest` too.
-- `setaddr` first looks at the new address and stores nothing if somebody answers
-  there. The probe can take the new address at once or when it is switched on
-  again. The console asks both addresses and says what to type next. If an
-  answer was lost, switch the probe off and on and type `scan`.
+- Use `setaddr` only with one probe on the wires. It stores nothing if somebody answers
+  at the new address, but it can overlook a second probe that measures at this moment.
+  Then both would have the same address. The probe can take the new address at once
+  or when it is switched on again. The console asks both addresses and says what to
+  type next. If an answer was lost, switch the probe off and on and type `scan`.
 
 A new probe, from its identity to another interval:
 

@@ -821,7 +821,7 @@ constexpr Row TABLE[] = {
     Row("partname", "<name:text 16>", Class::Stored, "flash", "Write the part name, zeros behind it", setPartName).change(NAME).example("partname probe 1 confirm"),
     Row("partname hex", "<data:hex 16..16>", Class::Stored, "flash", "Write the 16 bytes of the part name", setPartBytes).change(NAME).example("partname hex 70726f62652031000000000000000000 confirm"),
     Row("setaddr", "", Class::Read, "flash", "Address in the flash", one<showStoredAddress>),
-    Row("setaddr", "<0..7>", Class::Address, "flash", "Give the probe a new address", setAddress).change("the probe answers only at the new address").example("setaddr 1 confirm"),
+    Row("setaddr", "<0..7>", Class::Address, "flash", "Give the probe a new address, with no other probe on the wires", setAddress).change("the probe answers only at the new address").example("setaddr 1 confirm"),
 
     Row("offset", "", Class::Read, "adjust", "Offset of CO2", one<showOffset>),
     Row("offset", "<-32768..32767>", Class::Stored, "adjust", "Set the offset of CO2 in ppm", setOffset).change(ADJUSTMENT).example("offset 0 confirm"),
