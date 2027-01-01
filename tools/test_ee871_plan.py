@@ -104,10 +104,14 @@ RUNS = [
   second.start();
   port.run([&] {
     second.poll();""", "restart"),
+    # the second byte of a record. Without the end of its line the runner waits for the record and says no_done
     Run("a byte is lost", **line("""size_t sent = 0;
+    bool isLost = false;
     size_t write(const char* data, size_t size) override {
-      const bool loses = sent < 20000 && (sent += size) >= 20000;
-      return ModelPort::write(data, size - loses) + loses;
+      sent += size;
+      if (isLost || sent < 20000 || *data != '@') return ModelPort::write(data, size);
+      isLost = true;
+      return ModelPort::write(data, 1) + ModelPort::write(data + 2, size - 2) + 1;
     }"""), found_by="stream"),
     Run("the firmware is from another commit", PROGRAM, '"0123456789abcdef', '"1123456789abcdef', "identity"),
     # ---------------------------------------------------------------- what happens after the answer to a command
